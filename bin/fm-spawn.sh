@@ -574,9 +574,9 @@ if [ "$TRACEPARENT_SET" -eq 1 ]; then
     exit 1
   }
 fi
-# A Claude Code Remote Control display name is a secondmate-only identity axis
-# (AGENTS.md's "captains"); crewmate and scout launches never take one. For
-# --relaunch, $KIND is still its hardcoded default here and only resolves to
+# A Claude Code Remote Control display name is a secondmate-only identity axis;
+# crewmate and scout launches never take one. For --relaunch, $KIND is still
+# its hardcoded default here and only resolves to
 # the task's real recorded kind once the --relaunch adoption block below reads
 # it from the durable record, so this check is deferred there instead.
 if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
@@ -2023,9 +2023,9 @@ compact_window_flag_for_harness() {
   printf -- '--autocompact 1000000 '
 }
 
-# Claude Code Remote Control is secondmate-only (AGENTS.md's "captains") and
-# claude-only; a crewmate/scout claude launch or any non-claude harness gets an
-# empty flag here, keeping those launch commands unchanged.
+# Claude Code Remote Control is secondmate-only and claude-only; a crewmate/scout
+# claude launch or any non-claude harness gets an empty flag here, keeping those
+# launch commands unchanged.
 remote_control_flag_for_harness() {
   local harness=$1 kind=$2 name=$3
   [ "$harness" = claude ] && [ "$kind" = secondmate ] && [ -n "$name" ] || return 0
