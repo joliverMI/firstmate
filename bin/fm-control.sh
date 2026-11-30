@@ -6,6 +6,7 @@
 #        fm-control.sh <task-id> exit
 #        fm-control.sh <task-id> relaunch [--harness <name>] [--model <name>]
 #                                         [--effort <level>]
+#                                         [--remote-control <name>]
 #                                         (--note <text> | --note-file <path>)
 #
 # Why this exists, and how it differs from fm-send.sh. bin/fm-send.sh is the
@@ -42,6 +43,11 @@
 #              already recorded for it.
 #              A prefixed raw-command basename cannot reconstruct its launch
 #              command, so relaunch requires an explicit --harness for it.
+#              --remote-control <name> applies only to a secondmate relaunch
+#              and bypasses fm-spawn.sh's own config/secondmate-remote-control
+#              lookup for this one call, exactly like an explicit --model or
+#              --effort bypasses config/secondmate-harness's tokens; without
+#              it, fm-spawn.sh resolves the name itself as for any respawn.
 #              --note is required for a ship or scout, whose replacement
 #              inherits the local copy but none of the conversation; a
 #              secondmate reconciles its own home's records at startup, so its
@@ -192,9 +198,11 @@ fi
 NEW_HARNESS=
 NEW_MODEL=
 NEW_EFFORT=
+NEW_REMOTE_CONTROL=
 HARNESS_SET=0
 MODEL_SET=0
 EFFORT_SET=0
+REMOTE_CONTROL_SET=0
 NOTE=
 NOTE_SET=0
 control_want_value=
@@ -207,6 +215,7 @@ for control_arg in "$@"; do
       harness) NEW_HARNESS=$control_arg; HARNESS_SET=1 ;;
       model) NEW_MODEL=$control_arg; MODEL_SET=1 ;;
       effort) NEW_EFFORT=$control_arg; EFFORT_SET=1 ;;
+      remote_control) NEW_REMOTE_CONTROL=$control_arg; REMOTE_CONTROL_SET=1 ;;
       note) NOTE=$control_arg; NOTE_SET=1 ;;
       note_file)
         [ -f "$control_arg" ] || die "--note-file '$control_arg' is not a readable file"
@@ -224,6 +233,8 @@ for control_arg in "$@"; do
     --model=*) NEW_MODEL=${control_arg#--model=}; MODEL_SET=1 ;;
     --effort) control_want_value=effort ;;
     --effort=*) NEW_EFFORT=${control_arg#--effort=}; EFFORT_SET=1 ;;
+    --remote-control) control_want_value=remote_control ;;
+    --remote-control=*) NEW_REMOTE_CONTROL=${control_arg#--remote-control=}; REMOTE_CONTROL_SET=1 ;;
     --note) control_want_value=note ;;
     --note=*) NOTE=${control_arg#--note=}; NOTE_SET=1 ;;
     --note-file) control_want_value=note_file ;;
@@ -241,12 +252,16 @@ if [ -n "$control_want_value" ]; then
 fi
 
 if [ "$VERB" != relaunch ]; then
-  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
-    || die "--harness, --model, --effort, and --note apply to 'relaunch' only"
+  [ "$HARNESS_SET" = 0 ] && [ "$MODEL_SET" = 0 ] && [ "$EFFORT_SET" = 0 ] && [ "$REMOTE_CONTROL_SET" = 0 ] && [ "$NOTE_SET" = 0 ] \
+    || die "--harness, --model, --effort, --remote-control, and --note apply to 'relaunch' only"
 fi
 [ "$HARNESS_SET" = 0 ] || [ -n "$NEW_HARNESS" ] || die "--harness requires a non-empty value"
 [ "$MODEL_SET" = 0 ] || [ -n "$NEW_MODEL" ] || die "--model requires a non-empty value"
 [ "$EFFORT_SET" = 0 ] || [ -n "$NEW_EFFORT" ] || die "--effort requires a non-empty value"
+[ "$REMOTE_CONTROL_SET" = 0 ] || [ -n "$NEW_REMOTE_CONTROL" ] || die "--remote-control requires a non-empty value"
+# A Claude Code Remote Control display name is a secondmate-only identity axis;
+# relaunch also handles ship/scout kinds, so the kind restriction is enforced
+# in do_relaunch below, where $KIND is actually known.
 case "$NEW_EFFORT" in
   ''|default|low|medium|high|xhigh|max) ;;
   *) die "--effort must be one of default, low, medium, high, xhigh, max" ;;
@@ -813,6 +828,9 @@ do_relaunch() {
       ;;
   esac
 
+  [ "$REMOTE_CONTROL_SET" = 0 ] || [ "$KIND" = secondmate ] \
+    || die "--remote-control applies only to a secondmate relaunch, not task $ID's kind '$KIND'"
+
   if [ -n "$NOTE" ]; then
     note_line="note_file=$NOTE_FILE"
   else
@@ -837,6 +855,12 @@ do_relaunch() {
   spawn_args=("$ID" --relaunch --harness "$TARGET_HARNESS")
   [ "$TARGET_MODEL" = default ] || spawn_args+=(--model "$TARGET_MODEL")
   [ "$TARGET_EFFORT" = default ] || spawn_args+=(--effort "$TARGET_EFFORT")
+  # An explicit --remote-control is this call's own: it bypasses fm-spawn.sh's
+  # internal config/secondmate-remote-control auto-resolution the same way
+  # --model/--effort already bypass the config/secondmate-harness tokens above,
+  # which matters for the remote relaunch path where that config is this
+  # process's own (the remote host's), not the primary's.
+  [ "$REMOTE_CONTROL_SET" = 0 ] || spawn_args+=(--remote-control "$NEW_REMOTE_CONTROL")
   if FM_CONTROL_RELAUNCH_TX="$RELAUNCH_TX" \
       "$SCRIPT_DIR/fm-spawn.sh" "${spawn_args[@]}" >/dev/null; then
     RELAUNCH_META_PUBLISHED=1

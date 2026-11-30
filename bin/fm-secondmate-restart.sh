@@ -125,6 +125,7 @@ HOST=()
 HARNESS=()
 MODEL=()
 EFFORT=()
+RC_NAME=()
 RESTART_PID=()
 RESTART_RESULT=()
 
@@ -163,9 +164,12 @@ restart_mate() {  # <array-index>
   local i=$1 id restart_out restart_rc restart_reason ran_on
   id=${IDS[$i]}
   if [ "${PLACEMENT[i]}" = remote ]; then
+    local relaunch_args=("$id" "${HARNESS[i]}" "${MODEL[i]:-default}" "${EFFORT[i]:-default}")
+    # Only append the Remote Control name when configured, so an unconfigured
+    # id's relaunch command stays byte-identical to before this flag existed.
+    [ -z "${RC_NAME[i]}" ] || relaunch_args+=("${RC_NAME[i]}")
     restart_out=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-on.sh" "$id" \
-      fm-remote-secondmate-control.sh relaunch \
-      "$id" "${HARNESS[i]}" "${MODEL[i]:-default}" "${EFFORT[i]:-default}" < /dev/null 2>&1)
+      fm-remote-secondmate-control.sh relaunch "${relaunch_args[@]}" < /dev/null 2>&1)
     restart_rc=$?
   else
     restart_out=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
@@ -256,6 +260,7 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
   HARNESS[i]=""
   MODEL[i]=""
   EFFORT[i]=""
+  RC_NAME[i]=""
   if ! fm_secondmate_restart_capable "$STATE/$id.meta"; then
     REASON[i]=$FM_SECONDMATE_RESTART_REASON
     i=$((i + 1))
@@ -279,6 +284,9 @@ while [ "$i" -lt "${#IDS[@]}" ]; do
       ''|low|medium|high|xhigh|max) ;;
       *) EFFORT[i]="" ;;
     esac
+    # config/secondmate-remote-control is likewise this PRIMARY's own, per-id
+    # setting and is never inherited into the remote home's own config.
+    RC_NAME[i]=$("$SCRIPT_DIR/fm-harness.sh" secondmate-remote-control "$id" 2>/dev/null || true)
   fi
 
   if ! corr=$(fm_pending_reply_create "$FM_HOME" "$STATE" "$id" \

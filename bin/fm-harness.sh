@@ -13,6 +13,13 @@
 #                                        config/secondmate-harness, or empty when absent.
 #        fm-harness.sh secondmate-effort   print the optional EFFORT token from
 #                                        config/secondmate-harness, or empty when absent.
+#        fm-harness.sh secondmate-remote-control <id>   print the configured Claude
+#                                        Code Remote Control display name for secondmate
+#                                        <id> from config/secondmate-remote-control, or
+#                                        empty when absent or unconfigured for that id.
+# config/secondmate-remote-control format: one "<id> <name>" line per secondmate,
+# whitespace-separated, <name> taking the rest of the line. The PRIMARY's own
+# setting and never inherited downstream - secondmates do not spawn secondmates.
 # config/secondmate-harness format: a single line "<harness> [<model>] [<effort>]",
 # whitespace-separated. A bare "<harness>" (today's format) behaves exactly as before:
 # harness only, no model/effort. Only the first non-empty, non-comment line is parsed.
@@ -270,10 +277,37 @@ resolve_secondmate_effort() {
   secondmate_field 3
 }
 
+# Print the configured Claude Code Remote Control display name for secondmate
+# <id> from config/secondmate-remote-control ("<id> <name>" lines, first match
+# for <id> wins), or nothing when the file is absent or has no line for <id>.
+secondmate_remote_control_name() {
+  local id=$1 line line_id line_name
+  [ -n "$id" ] || return 0
+  [ -f "$CONFIG/secondmate-remote-control" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -n "$line" ] || continue
+    case "$line" in
+      '#'*) continue ;;
+    esac
+    # shellcheck disable=SC2086  # deliberate word-splitting: tokenizing the line into fields
+    set -- $line
+    line_id=${1:-}
+    shift || true
+    line_name="$*"
+    if [ "$line_id" = "$id" ] && [ -n "$line_name" ]; then
+      printf '%s\n' "$line_name"
+      return 0
+    fi
+  done < "$CONFIG/secondmate-remote-control"
+}
+
 case "${1:-}" in
   crew) resolve_crew ;;
   secondmate) resolve_secondmate ;;
   secondmate-model) resolve_secondmate_model ;;
   secondmate-effort) resolve_secondmate_effort ;;
+  secondmate-remote-control) secondmate_remote_control_name "${2:-}" ;;
   *) detect_own ;;
 esac
