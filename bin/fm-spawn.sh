@@ -3,7 +3,13 @@
 # secondmate in its isolated firstmate home.
 # Usage: fm-spawn.sh <task-id> <project-dir> --mode <no-mistakes|direct-PR|local-only> --yolo <on|off> [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--compact-window <capped|full>] [--backend <name>] [--card <card-id>]
 #        fm-spawn.sh <task-id> <project-dir> --scout [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--compact-window <capped|full>] [--backend <name>] [--card <card-id>]
-#        fm-spawn.sh <task-id> [<firstmate-home>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] --secondmate
+#        fm-spawn.sh <task-id> [<firstmate-home>] [--harness <name>|harness|launch-command] [--model <name>] [--effort <level>] [--backend <name>] [--remote-control <name>] --secondmate
+#   --remote-control <name> is secondmate-only and claude-harness-only: it adds
+#   Claude Code's own --remote-control <name> flag to the launch command, naming
+#   the secondmate for Claude Code Remote Control. With no explicit flag, a
+#   --secondmate spawn resolves the id's name from config/secondmate-remote-
+#   control (docs/configuration.md); a non-claude harness ignores a configured
+#   or explicit name with a warning instead of erroring.
 #   --mode and --yolo are this task's delivery contract, REQUIRED for every ship
 #   spawn and refused on --scout and --secondmate spawns. Firstmate resolves both
 #   per task at intake (AGENTS.md section 7); data/projects.md holds the captain's
@@ -477,6 +483,7 @@ YOLO=
 TRACEPARENT_ARG=
 CARD_ARG=
 COMPACT_WINDOW=
+REMOTECONTROL_ARG=
 HARNESS_SET=0
 MODEL_SET=0
 EFFORT_SET=0
@@ -486,6 +493,7 @@ YOLO_SET=0
 TRACEPARENT_SET=0
 CARD_SET=0
 COMPACT_WINDOW_SET=0
+REMOTECONTROL_SET=0
 RELAUNCH=0
 POS=()
 want_value=
@@ -504,6 +512,7 @@ for a in "$@"; do
       traceparent) TRACEPARENT_ARG=$a; TRACEPARENT_SET=1 ;;
       card) CARD_ARG=$a; CARD_SET=1 ;;
       compactwindow) COMPACT_WINDOW=$a; COMPACT_WINDOW_SET=1 ;;
+      remotecontrol) REMOTECONTROL_ARG=$a; REMOTECONTROL_SET=1 ;;
       *) echo "error: internal parser state for --$want_value" >&2; exit 1 ;;
     esac
     want_value=
@@ -531,6 +540,8 @@ for a in "$@"; do
     --card=*) CARD_ARG=${a#--card=}; CARD_SET=1 ;;
     --compact-window) want_value=compactwindow ;;
     --compact-window=*) COMPACT_WINDOW=${a#--compact-window=}; COMPACT_WINDOW_SET=1 ;;
+    --remote-control) want_value=remotecontrol ;;
+    --remote-control=*) REMOTECONTROL_ARG=${a#--remote-control=}; REMOTECONTROL_SET=1 ;;
     *) POS+=("$a") ;;
   esac
 done
@@ -545,6 +556,7 @@ done
 [ "$CARD_SET" -eq 0 ] || [ -n "$CARD_ARG" ] || { echo "error: --card requires a non-empty value" >&2; exit 1; }
 [ "$CARD_SET" -eq 0 ] || [ "$KIND" != secondmate ] || { echo "error: --card applies only to ship and scout spawns; a secondmate is recorded in the secondmate registry, never as a dashboard card" >&2; exit 1; }
 [ "$COMPACT_WINDOW_SET" -eq 0 ] || [ -n "$COMPACT_WINDOW" ] || { echo "error: --compact-window requires a non-empty value" >&2; exit 1; }
+[ "$REMOTECONTROL_SET" -eq 0 ] || [ -n "$REMOTECONTROL_ARG" ] || { echo "error: --remote-control requires a non-empty value" >&2; exit 1; }
 case "$COMPACT_WINDOW" in
   ''|capped|full) ;;
   *) echo "error: --compact-window must be 'capped' or 'full'" >&2; exit 1 ;;
@@ -561,6 +573,15 @@ if [ "$TRACEPARENT_SET" -eq 1 ]; then
     echo "error: --traceparent is not a valid W3C traceparent" >&2
     exit 1
   }
+fi
+# A Claude Code Remote Control display name is a secondmate-only identity axis;
+# crewmate and scout launches never take one. For --relaunch, $KIND is still
+# its hardcoded default here and only resolves to
+# the task's real recorded kind once the --relaunch adoption block below reads
+# it from the durable record, so this check is deferred there instead.
+if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
+  echo "error: --remote-control applies only to --secondmate spawns" >&2
+  exit 1
 fi
 case "$EFFORT" in
   ''|low|medium|high|xhigh|max) ;;
@@ -615,7 +636,7 @@ else
 fi
 
 spawn_remote_secondmate() {
-  local id=$1 remote host root home harness positional model effort backend out rc meta tmp
+  local id=$1 remote host root home harness positional model effort backend out rc meta tmp remote_control
   local remote_backend remote_target remote_harness remote_herdr_session registry_lock remote_lock remote_generation
   local remote_traceparent remote_recorded_traceparent sm_primary_head sync_out sync_rc
   local -a launch_args
@@ -676,6 +697,18 @@ spawn_remote_secondmate() {
       effort=$("$SCRIPT_DIR/fm-harness.sh" secondmate-effort)
       [ -n "$effort" ] || effort=-
     fi
+  fi
+  # config/secondmate-remote-control is the PRIMARY's own setting and is never
+  # inherited into the remote secondmate's own config, so the name must be
+  # resolved HERE and carried over explicitly, exactly like model/effort above.
+  remote_control=${REMOTECONTROL_ARG:--}
+  if [ "$REMOTECONTROL_SET" -eq 0 ]; then
+    remote_control=$("$SCRIPT_DIR/fm-harness.sh" secondmate-remote-control "$id")
+    [ -n "$remote_control" ] || remote_control=-
+  fi
+  if [ "$remote_control" != - ] && [ "$harness" != claude ]; then
+    echo "warning: secondmate $id has a configured Remote Control name ('$remote_control') but is launching on harness '$harness'; Claude Code Remote Control is supported for the claude harness only, ignoring" >&2
+    remote_control=-
   fi
   # A remote second mate always runs on Herdr: its server belongs to the host's
   # own GUI login session, so the endpoint outlives every SSH connection that
@@ -789,7 +822,14 @@ spawn_remote_secondmate() {
     remote_traceparent=$(FM_TRACE_CONTEXT=on fm_trace_context_resolve "$CONFIG" "$meta" || true)
   fi
   launch_args=("$id" "$harness" "$model" "$effort" "$backend")
-  [ -z "$remote_traceparent" ] || launch_args+=("$remote_traceparent")
+  if [ "$remote_control" != - ]; then
+    # remote_control is a trailing positional, so a configured name forces the
+    # traceparent slot (position 6) to stay present, even empty, to keep
+    # remote_control at its fixed position 7 for cmd_launch to read.
+    launch_args+=("$remote_traceparent" "$remote_control")
+  elif [ -n "$remote_traceparent" ]; then
+    launch_args+=("$remote_traceparent")
+  fi
   if out=$("$SCRIPT_DIR/fm-on.sh" "$id" fm-remote-secondmate-control.sh launch \
     "${launch_args[@]}" < /dev/null 2>&1); then
     rc=0
@@ -1327,6 +1367,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RELAUNCH_PRIOR_HARNESS=$(fm_meta_get "$RELAUNCH_META" harness)
   KIND=$(fm_meta_get "$RELAUNCH_META" kind)
   [ -n "$KIND" ] || KIND=ship
+  if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$KIND" != secondmate ]; then
+    echo "error: --remote-control applies only to --secondmate spawns" >&2
+    exit 1
+  fi
   MODE=$(fm_meta_get "$RELAUNCH_META" mode)
   YOLO=$(fm_meta_get "$RELAUNCH_META" yolo)
   RELAUNCH_WT=$(fm_meta_get "$RELAUNCH_META" worktree)
@@ -1467,7 +1511,7 @@ launch_template() {
     # alone disables the feature; keep both so a managed override of one still
     # leaves the other in force. Both are per-launch, scoped to this invocation only,
     # and never touch the captain's global ~/.claude/settings.json.
-    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions --settings '\''{"feedbackDrafts":"off"}'\'' __MODELFLAG____EFFORTFLAG____COMPACTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    claude) printf '%s' 'CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions --settings '\''{"feedbackDrafts":"off"}'\'' __MODELFLAG____EFFORTFLAG____COMPACTFLAG____REMOTECONTROLFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     codex)
       if [ "$kind" = secondmate ]; then
         printf '%s' 'codex __MODELFLAG____EFFORTFLAG__--dangerously-bypass-approvals-and-sandbox "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
@@ -1747,6 +1791,22 @@ if [ "$HARNESS" = omp ]; then
   omp_model_validate "$OMP_BIN" "$MODEL" || exit 1
 fi
 
+# config/secondmate-remote-control may carry a per-secondmate Claude Code Remote
+# Control display name ("<id> <name>" lines). Unlike the model/effort tokens
+# above, this is independent of how the harness itself was chosen, so it is
+# resolved for every --secondmate spawn rather than only when the harness came
+# from the config fallback chain. An explicit --remote-control still wins.
+RC_NAME=
+if [ "$REMOTECONTROL_SET" -eq 1 ]; then
+  RC_NAME=$REMOTECONTROL_ARG
+elif [ "$KIND" = secondmate ]; then
+  RC_NAME=$("$SCRIPT_DIR/fm-harness.sh" secondmate-remote-control "$ID" 2>/dev/null || true)
+fi
+if [ -n "$RC_NAME" ] && [ "$HARNESS" != claude ]; then
+  echo "warning: secondmate $ID has a configured Remote Control name ('$RC_NAME') but is launching on harness '$HARNESS'; Claude Code Remote Control is supported for the claude harness only, ignoring" >&2
+  RC_NAME=
+fi
+
 secondmate_registry_value() {
   secondmate_registry_field "$DATA/secondmates.md" "$1" "$2"
 }
@@ -1961,6 +2021,15 @@ compact_window_flag_for_harness() {
   local harness=$1 choice=$2
   [ "$harness" = claude ] && [ "$choice" = full ] || return 0
   printf -- '--autocompact 1000000 '
+}
+
+# Claude Code Remote Control is secondmate-only and claude-only; a crewmate/scout
+# claude launch or any non-claude harness gets an empty flag here, keeping those
+# launch commands unchanged.
+remote_control_flag_for_harness() {
+  local harness=$1 kind=$2 name=$3
+  [ "$harness" = claude ] && [ "$kind" = secondmate ] && [ -n "$name" ] || return 0
+  printf -- '--remote-control %s ' "$(shell_quote "$name")"
 }
 
 case "$LAUNCH" in
@@ -3954,9 +4023,11 @@ sq_worktree=$(shell_quote "$WT")
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL")
 EFFORTFLAG=$(effort_flag_for_harness "$HARNESS" "$EFFORT")
 COMPACTFLAG=$(compact_window_flag_for_harness "$HARNESS" "$COMPACT_WINDOW_EFFECTIVE")
+REMOTECONTROLFLAG=$(remote_control_flag_for_harness "$HARNESS" "$KIND" "$RC_NAME")
 LAUNCH=${LAUNCH//__MODELFLAG__/$MODELFLAG}
 LAUNCH=${LAUNCH//__EFFORTFLAG__/$EFFORTFLAG}
 LAUNCH=${LAUNCH//__COMPACTFLAG__/$COMPACTFLAG}
+LAUNCH=${LAUNCH//__REMOTECONTROLFLAG__/$REMOTECONTROLFLAG}
 if [ "$HARNESS" = rovo ]; then
   ROVOCONFIGOVERRIDE=$(rovo_config_override_flag "$EFFORT" "$DATA" "$STATE" "$ID") || {
     echo "error: could not resolve this task's home paths for rovo's allowedExternalPaths grant" >&2
