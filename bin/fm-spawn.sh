@@ -575,8 +575,11 @@ if [ "$TRACEPARENT_SET" -eq 1 ]; then
   }
 fi
 # A Claude Code Remote Control display name is a secondmate-only identity axis
-# (AGENTS.md's "captains"); crewmate and scout launches never take one.
-if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$KIND" != secondmate ]; then
+# (AGENTS.md's "captains"); crewmate and scout launches never take one. For
+# --relaunch, $KIND is still its hardcoded default here and only resolves to
+# the task's real recorded kind once the --relaunch adoption block below reads
+# it from the durable record, so this check is deferred there instead.
+if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$RELAUNCH" -eq 0 ] && [ "$KIND" != secondmate ]; then
   echo "error: --remote-control applies only to --secondmate spawns" >&2
   exit 1
 fi
@@ -1364,6 +1367,10 @@ if [ "$RELAUNCH" -eq 1 ]; then
   RELAUNCH_PRIOR_HARNESS=$(fm_meta_get "$RELAUNCH_META" harness)
   KIND=$(fm_meta_get "$RELAUNCH_META" kind)
   [ -n "$KIND" ] || KIND=ship
+  if [ "$REMOTECONTROL_SET" -eq 1 ] && [ "$KIND" != secondmate ]; then
+    echo "error: --remote-control applies only to --secondmate spawns" >&2
+    exit 1
+  fi
   MODE=$(fm_meta_get "$RELAUNCH_META" mode)
   YOLO=$(fm_meta_get "$RELAUNCH_META" yolo)
   RELAUNCH_WT=$(fm_meta_get "$RELAUNCH_META" worktree)
