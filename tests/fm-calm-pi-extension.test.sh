@@ -3564,7 +3564,12 @@ JS
     "file://$export_file" >"$export_dom" 2>/dev/null &
   chrome_pid=$!
   chrome_wait=0
-  while kill -0 "$chrome_pid" 2>/dev/null && [ "$chrome_wait" -lt 100 ]; do
+  # A 10s budget intermittently clipped a real Chrome process under CI runner
+  # contention before --dump-dom finished writing, failing the test even
+  # though Chrome would have completed moments later. 30s gives it headroom
+  # without masking a genuinely hung or missing Chrome (reap/kill below still
+  # bounds the worst case).
+  while kill -0 "$chrome_pid" 2>/dev/null && [ "$chrome_wait" -lt 300 ]; do
     grep -Fq '</html>' "$export_dom" 2>/dev/null && break
     sleep 0.1
     chrome_wait=$((chrome_wait + 1))
