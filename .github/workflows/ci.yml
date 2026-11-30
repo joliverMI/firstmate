@@ -9,6 +9,17 @@ on:
 permissions:
   contents: read
 
+env:
+  # Single owner of the pinned Pi/TypeScript versions used by every "Install
+  # the Pi package and TypeScript for the Pi extension tests" step below.
+  # An unpinned `npm install -g` here picks up whatever upstream publishes at
+  # run time, so a new Pi or TypeScript release can silently break the Pi
+  # extension typecheck on main with no corresponding repo change to blame.
+  # Bump both together after verifying tests/fm-pi-primary-types.test.sh
+  # passes against the new versions.
+  FM_PI_CODING_AGENT_VERSION: "1.7.0"
+  FM_TYPESCRIPT_VERSION: "7.0.2"
+
 jobs:
   lint:
     name: Lint
@@ -72,7 +83,7 @@ jobs:
       - name: Install the Pi package and TypeScript for the Pi extension tests
         run: |
           set -eu
-          npm install -g @earendil-works/pi-coding-agent typescript
+          npm install -g "@earendil-works/pi-coding-agent@$FM_PI_CODING_AGENT_VERSION" "typescript@$FM_TYPESCRIPT_VERSION"
           npm ls -g --depth 0 @earendil-works/pi-coding-agent
           tsc --version
       - name: Run portable parallel shard 1
@@ -185,7 +196,7 @@ jobs:
       - name: Install the Pi package and TypeScript for the Pi extension tests
         run: |
           set -eu
-          npm install -g @earendil-works/pi-coding-agent typescript
+          npm install -g "@earendil-works/pi-coding-agent@$FM_PI_CODING_AGENT_VERSION" "typescript@$FM_TYPESCRIPT_VERSION"
           npm ls -g --depth 0 @earendil-works/pi-coding-agent
           tsc --version
       - name: Run portable serial shard ${{ matrix.shard }}
