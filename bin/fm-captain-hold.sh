@@ -256,6 +256,9 @@ DATA="${FM_DATA_OVERRIDE:-$FM_HOME/data}"
 # shellcheck source=bin/fm-parent-channel-lib.sh
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/fm-parent-channel-lib.sh"
+# shellcheck source=bin/fm-backend.sh
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/fm-backend.sh"
 
 PARENT_HOLD_PUBLISHED=0
 publish_parent_hold() {  # <task-id> <occurrence> <verb> <note>
@@ -804,6 +807,7 @@ AWAIT_WATCH_DEADLINE_SECS=2592000
 
 card_link_path() { printf '%s/%s.hold-card\n' "$STATE" "$1"; }
 card_pending_path() { printf '%s/%s.hold-card-pending\n' "$STATE" "$1"; }
+card_advance_pending_path() { printf '%s/%s.hold-card-advance-pending\n' "$STATE" "$1"; }
 await_source_path() { printf '%s/%s.hold-await-source\n' "$STATE" "$1"; }
 
 # Best-effort re-sync of an already-linked card's ask text, only while the
@@ -849,6 +853,71 @@ link_dashboard_card() {  # <task-id> <title> <captain> <kind: needs-action|needs
     pending=$(card_pending_path "$id")
     (umask 077; printf 'title=%s\ncaptain=%s\nkind=%s\ntext=%s\n' "$title" "$captain" "$kind" "$text" > "$pending") || true
     printf 'fm-captain-hold: dashboard unreachable; card for %s deferred to resume-pending-cards\n' "$id" >&2
+  fi
+}
+
+# Stage a retry for an advance that could not reach the board, worded and
+# shaped exactly like link_dashboard_card's own deferral to
+# resume-pending-cards. Never fails the close that already happened.
+stage_advance_pending() {  # <task-id> <card-id> <release-0-or-1>
+  local id=$1 card_id=$2 release=$3
+  (umask 077; printf 'card_id=%s\nrelease=%s\n' "$card_id" "$release" \
+    > "$(card_advance_pending_path "$id")") || true
+  printf 'fm-captain-hold: dashboard unreachable; card %s for %s not advanced, deferred to resume-pending-cards\n' \
+    "$card_id" "$id" >&2
+}
+
+# Best-effort: closing a captain hold -- answered or released -- advances its
+# linked card out of the two statuses that mean he is the next step, because
+# his answer just supplied that step himself. A card he has already moved on
+# from (anything but needs_action/needs_review) is left exactly where it is,
+# and so is a card the board cannot answer for at all. A release means the
+# gated work resumes: the card goes to `working` when a crew is genuinely
+# live on the task already, `not_started` otherwise. A plain answer or close
+# means nothing further is owed by the fleet: the card goes to `review`,
+# never `complete`, which only he sets. Either way the status-history note
+# quotes that his answer was recorded. A board that cannot be reached, at
+# either the read or the write, never fails the close: it warns and leaves a
+# pending marker for resume-pending-cards to retry.
+# docs/captain-hold-lifecycle.md "Answering advances the card" is the single
+# owner of this contract.
+advance_hold_card() {  # <task-id> <release-0-or-1>
+  local id=$1 release=$2 link card_id status target note meta backend target_ep live
+  link=$(card_link_path "$id")
+  [ -s "$link" ] || return 0
+  card_id=$(cat "$link") || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  status=$("$DASHBOARD_BIN" show "$card_id" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || status=
+  if [ -z "$status" ]; then
+    stage_advance_pending "$id" "$card_id" "$release"
+    return 0
+  fi
+  case "$status" in
+    needs_action|needs_review) : ;;
+    *) rm -f -- "$(card_advance_pending_path "$id")"; return 0 ;;
+  esac
+  if [ "$release" = 1 ]; then
+    target=not_started
+    live=0
+    meta="$STATE/$id.meta"
+    if [ -f "$meta" ]; then
+      backend=$(fm_backend_of_meta "$meta" 2>/dev/null) || backend=
+      target_ep=$(fm_backend_target_of_meta "$meta" 2>/dev/null) || target_ep=
+      if [ -n "$backend" ] && [ -n "$target_ep" ] \
+        && [ "$(fm_backend_agent_alive "$backend" "$target_ep" 2>/dev/null)" = alive ]; then
+        live=1
+      fi
+    fi
+    [ "$live" = 1 ] && target=working
+    note="the Admiral's answer was recorded; work resumes"
+  else
+    target=review
+    note="the Admiral's answer was recorded; nothing further is owed by the fleet"
+  fi
+  if "$DASHBOARD_BIN" status "$card_id" "$target" --reason "$note" >/dev/null 2>&1; then
+    rm -f -- "$(card_advance_pending_path "$id")"
+  else
+    stage_advance_pending "$id" "$card_id" "$release"
   fi
 }
 
@@ -1024,6 +1093,7 @@ close_answered() {  # <task-id> <release-0-or-1>
     tasks_axi "done" "$1" >/dev/null || fail "could not close answered captain-held task $1"
   fi
   retire_await_watch "$1"
+  advance_hold_card "$1" "$2"
 }
 
 remove_interrupted_answer_stamp() {  # <task-id>
@@ -1913,13 +1983,13 @@ command_card_task() {  # <card-id>
   return 1
 }
 
-# Retry every deferred card link left by a board that was unreachable at hold
-# time. Best-effort and idempotent: a still-unreachable board leaves its
-# pending marker in place for the next sweep. Meant to be called from every
-# session start and recovery sweep, the same way
-# bin/fm-backlog-handoff.sh --resume-pending is.
+# Retry every deferred card link or advance left by a board that was
+# unreachable at hold or close time. Best-effort and idempotent: a still-
+# unreachable board leaves its pending marker in place for the next sweep.
+# Meant to be called from every session start and recovery sweep, the same
+# way bin/fm-backlog-handoff.sh --resume-pending is.
 command_resume_pending_cards() {
-  local f id title captain kind text card_id linked=0
+  local f id title captain kind text card_id linked=0 release
   [ "$#" -eq 0 ] || { usage >&2; exit 2; }
   for f in "$STATE"/*.hold-card-pending; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -1945,6 +2015,21 @@ command_resume_pending_cards() {
           printf 'linked: %s -> %s\n' "$id" "$card_id"
           linked=$((linked + 1))
         fi
+      fi
+    fi
+    fm_lock_release "$CAPTAIN_CONTROL_LOCK" || true
+    CAPTAIN_CONTROL_LOCK_HELD=0
+  done
+  for f in "$STATE"/*.hold-card-advance-pending; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    id=$(basename "$f" .hold-card-advance-pending)
+    acquire_task_control_lock "$id"
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      release=$(sed -n 's/^release=//p' "$f" | head -1)
+      advance_hold_card "$id" "${release:-0}"
+      if [ ! -f "$f" ]; then
+        printf 'advanced: %s\n' "$id"
+        linked=$((linked + 1))
       fi
     fi
     fm_lock_release "$CAPTAIN_CONTROL_LOCK" || true

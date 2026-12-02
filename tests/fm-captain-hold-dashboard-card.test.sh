@@ -9,6 +9,13 @@
 # card id to its held task, and --await-path arms (and answer retires) the
 # deliverable re-test watch. Driven only through fm-captain-hold.sh's and
 # fm-dashboard.sh's public CLIs, against a real, test-local dashboard server.
+#
+# Also covers docs/captain-hold-lifecycle.md "Answering advances the card":
+# answer and answer --release each advance the linked card out of
+# needs_action/needs_review (to review, or to not_started/working depending on
+# whether a crew is actually live), a card already moved on from is left
+# alone, and a board unreachable at close time defers the advance to its own
+# pending marker that resume-pending-cards later completes.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -249,6 +256,167 @@ test_rehold_with_a_changed_await_path_rearms_the_watch() {
   pass "re-holding the same task id with a changed --await-path retires the old deliverable watch and arms a fresh one for the new path"
 }
 
+# make_live_tmux <dir> <window>: a fake tmux reporting a live "claude"
+# foreground process in the named window, the same shape make_probe_tmux in
+# tests/fm-secondmate-liveness.test.sh uses to make fm_backend_agent_state
+# classify a window alive.
+make_live_tmux() {
+  local dir=$1 window=$2 fakebin
+  fakebin=$(fm_fakebin "$dir")
+  cat > "$fakebin/tmux" <<SH
+#!/usr/bin/env bash
+set -u
+case "\${1:-}" in
+  display-message)
+    for a in "\$@"; do case "\$a" in *pane_current_command*) printf '%s\n' claude; exit 0 ;; esac; done
+    exit 0 ;;
+  list-windows)
+    for a in "\$@"; do case "\$a" in *'#{window_id}'*) printf '%s\n' "@1 $window"; exit 0 ;; esac; done
+    printf '%s\n' "$window"; exit 0 ;;
+esac
+exit 0
+SH
+  chmod +x "$fakebin/tmux"
+}
+
+test_answer_advances_a_needs_action_card_to_review() {
+  local home card_id card
+  home=$(make_home answer-advances-review)
+  run_captain "$home" hold sample-answer-call \
+    --title "Choose the vendor" --reason "captain must choose a vendor" --repo sample \
+    >/dev/null || fail "could not create the vendor-choice captain-held task"
+  card_id=$(cat "$home/state/sample-answer-call.hold-card")
+
+  printf 'Go with the northern vendor.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-answer-call --decision-file "$home/decision.txt" >/dev/null \
+    || fail "could not answer the vendor-choice captain-held task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back after answering"
+  printf '%s' "$card" | jq -e '.status == "review"' >/dev/null \
+    || fail "answering a captain hold must advance its needs_action card to review: $card"
+  printf '%s' "$card" | jq -e '
+    [.status_history[]?.note // "" | select(contains("recorded"))] | length > 0
+  ' >/dev/null || fail "advancing the card left no status-history note quoting the recorded answer: $card"
+  pass "answering a captain hold (no release) advances its card from needs_action to review"
+}
+
+test_release_without_a_live_crew_advances_card_to_not_started() {
+  local home card_id card
+  home=$(make_home release-not-started)
+  run_captain "$home" hold sample-release-call \
+    --title "Approve the rollback" --reason "captain approval needed to roll back" --repo sample \
+    >/dev/null || fail "could not create the rollback-approval captain-held task"
+  card_id=$(cat "$home/state/sample-release-call.hold-card")
+
+  printf 'Approved, go ahead.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-release-call --decision-file "$home/decision.txt" --release >/dev/null \
+    || fail "could not release the rollback-approval captain-held task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back after releasing"
+  printf '%s' "$card" | jq -e '.status == "not_started"' >/dev/null \
+    || fail "releasing a captain hold with no live crew must advance its card to not_started: $card"
+  pass "releasing a captain hold with no crew live on the task advances its card to not_started"
+}
+
+test_release_with_a_live_crew_advances_card_to_working() {
+  local home card_id card
+  home=$(make_home release-working)
+  run_captain "$home" hold sample-live-release-call \
+    --title "Approve the migration" --reason "captain approval needed to migrate" --repo sample \
+    >/dev/null || fail "could not create the migration-approval captain-held task"
+  card_id=$(cat "$home/state/sample-live-release-call.hold-card")
+
+  printf 'window=sess:fm-live\n' > "$home/state/sample-live-release-call.meta"
+  make_live_tmux "$home" fm-live
+
+  printf 'Approved, resume the migration.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-live-release-call --decision-file "$home/decision.txt" --release >/dev/null \
+    || fail "could not release the migration-approval captain-held task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back after releasing"
+  printf '%s' "$card" | jq -e '.status == "working"' >/dev/null \
+    || fail "releasing a captain hold with a crew actually live must advance its card to working: $card"
+  pass "releasing a captain hold with a crew actually live on the task advances its card to working"
+}
+
+test_answer_leaves_a_card_already_moved_on_from_alone() {
+  local home card_id card
+  home=$(make_home already-moved-on)
+  run_captain "$home" hold sample-moved-on-call \
+    --title "Name the on-call rotation" --reason "captain must name the rotation" --repo sample \
+    >/dev/null || fail "could not create the rotation-naming captain-held task"
+  card_id=$(cat "$home/state/sample-moved-on-call.hold-card")
+
+  "$DASH" status "$card_id" working >/dev/null 2>&1 \
+    || fail "could not move the card on ourselves ahead of the answer, to set up the guard"
+
+  printf 'Night rotation it is.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-moved-on-call --decision-file "$home/decision.txt" >/dev/null \
+    || fail "could not answer the rotation-naming captain-held task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back"
+  printf '%s' "$card" | jq -e '.status == "working"' >/dev/null \
+    || fail "answering must never move a card the captain (or the fleet) already moved on from: $card"
+  pass "answering a captain hold never touches a card that is no longer needs_action/needs_review"
+}
+
+test_unreachable_board_at_answer_defers_the_advance_until_resumed() {
+  local home card_id card pending
+  home=$(make_home advance-pending-card)
+  run_captain "$home" hold sample-offline-answer-call \
+    --title "Approve the cutover" --reason "captain approval needed for cutover" --repo sample \
+    >/dev/null || fail "could not create the cutover-approval captain-held task"
+  card_id=$(cat "$home/state/sample-offline-answer-call.hold-card")
+
+  printf 'Approved, cut over Friday.\n' > "$home/decision.txt"
+  FM_DASHBOARD_HOST=127.0.0.1 FM_DASHBOARD_PORT=1 \
+    run_captain "$home" answer sample-offline-answer-call --decision-file "$home/decision.txt" \
+      >/dev/null 2>"$home/offline-answer.err" \
+    || fail "answering a captain hold must still succeed when the board is unreachable"
+
+  pending="$home/state/sample-offline-answer-call.hold-card-advance-pending"
+  assert_present "$pending" "an unreachable board must defer the card advance to a pending marker"
+  assert_grep "card_id=$card_id" "$pending" "the pending marker lost the linked card id"
+
+  card=$(card_json "$card_id") || fail "the card could not be read back while the board was briefly unreachable"
+  printf '%s' "$card" | jq -e '.status == "needs_action"' >/dev/null \
+    || fail "a deferred advance must leave the card exactly where it was: $card"
+
+  run_captain "$home" resume-pending-cards > "$home/resume.out" \
+    || fail "resume-pending-cards failed once the board was reachable again"
+  assert_grep "advanced: sample-offline-answer-call" "$home/resume.out" \
+    "resume-pending-cards did not report completing the deferred advance"
+  assert_absent "$pending" "resume-pending-cards left its advance-pending marker behind after advancing"
+
+  card=$(card_json "$card_id") || fail "the card could not be read back after resuming"
+  printf '%s' "$card" | jq -e '.status == "review"' >/dev/null \
+    || fail "resume-pending-cards did not complete the deferred advance to review: $card"
+  pass "an unreachable board at answer time defers the card advance to a pending marker that resume-pending-cards later completes"
+}
+
+test_reconcile_close_advances_the_card_to_review() {
+  local home card_id card
+  home=$(make_home reconcile-close-card)
+  run_captain "$home" hold sample-reconcile-call \
+    --title "Approve the stale request" --reason "captain approval requested" --repo sample \
+    >/dev/null || fail "could not create the reconcile-bound captain-held task"
+  card_id=$(cat "$home/state/sample-reconcile-call.hold-card")
+
+  run_captain "$home" bind board-src >/dev/null || fail "could not bind the reconcile source"
+  printf 'sample-reconcile-call\n' | run_captain "$home" reconcile-requests --source-id board-src \
+    --source "captured board result" >/dev/null \
+    || fail "could not record the pending reconcile request"
+
+  printf 'The underlying request was withdrawn.\n' > "$home/evidence.txt"
+  run_captain "$home" reconcile close sample-reconcile-call --evidence-file "$home/evidence.txt" >/dev/null \
+    || fail "could not reconcile-close the captain-held task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back after reconciling"
+  printf '%s' "$card" | jq -e '.status == "review"' >/dev/null \
+    || fail "reconcile close must advance its needs_action card to review exactly like answer does: $card"
+  pass "reconcile close advances its card from needs_action to review, the same as an ordinary answer"
+}
+
 test_hold_creates_a_needs_action_card_with_the_reason
 test_card_plan_creates_a_needs_review_card
 test_rehold_reuses_the_linked_card_and_resyncs_the_reason
@@ -256,3 +424,9 @@ test_unreachable_board_defers_to_a_pending_marker_until_resumed
 test_card_task_reverse_looks_up_the_held_task
 test_await_path_arms_and_answer_retires_the_deliverable_watch
 test_rehold_with_a_changed_await_path_rearms_the_watch
+test_answer_advances_a_needs_action_card_to_review
+test_release_without_a_live_crew_advances_card_to_not_started
+test_release_with_a_live_crew_advances_card_to_working
+test_answer_leaves_a_card_already_moved_on_from_alone
+test_unreachable_board_at_answer_defers_the_advance_until_resumed
+test_reconcile_close_advances_the_card_to_review

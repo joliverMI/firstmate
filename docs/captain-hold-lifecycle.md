@@ -45,6 +45,16 @@ A hold waiting on a named deliverable may carry `--await-path <path>`, recorded 
 A repeat `hold` that carries `--await-path` always retires whatever watch is already armed for that task id before arming a fresh one, so a re-hold whose deliverable turned out to land somewhere else re-points the watch instead of leaving it armed against the stale path.
 `answer` retires that watch, best-effort, in the same act that closes the hold, whether the close comes through the direct command or through the "repaired" (closed-outside-the-script) path.
 
+### Answering advances the card
+
+Recording the captain's answer or release also advances the linked card, so a card never sits asking for him after he has already answered it.
+`close_answered`, the single funnel behind `answer`, `answers` (the keyed-answer intake, including the `fm-send.sh --resolve-key` path that feeds it), `answer --release`, and `reconcile close`, calls `advance_hold_card` for every close, through `bin/fm-dashboard.sh`'s own public CLI, never the database directly.
+It is a no-op whenever the card is not `needs_action`/`needs_review`: a card the captain, or anything else, has already moved on from is left exactly where it is, and nothing here ever moves a card backward or marks `complete`, which only he sets.
+Otherwise it picks the destination from what the close actually recorded: an ordinary close (`answer`, `reconcile close`) means nothing further is owed by the fleet, so the card goes to `review`; a release means the gated work resumes, so the card goes to `working` when `bin/fm-backend.sh`'s `fm_backend_agent_alive` finds a crew genuinely live on the task's recorded endpoint, or `not_started` otherwise.
+Either way the status-history note quotes that the captain's answer was recorded.
+A board this home cannot reach never costs the close itself: the intended advance is staged in `state/<id>.hold-card-advance-pending` instead, and `resume-pending-cards` completes it once the board answers again, the same shape `hold`'s own pending card link already uses.
+A remote secondmate's hold card lives on the primary's board exactly like any other, so its own `close_answered` call reaches it through whichever of `FM_DASHBOARD_URL`, `FM_DASHBOARD_HOST`/`_PORT`, or `config/dashboard-url` that home already resolves the board through; no separate path is needed.
+
 ## Cleanup never closes a captain call
 
 The policy prefers holding the very work item a question gates, so the backlog row a finished task's cleanup is about to close is routinely the captain's own call.
