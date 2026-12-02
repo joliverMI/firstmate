@@ -1,0 +1,38 @@
+Scenario: a captain-held task is closed out-of-band (tasks-axi done, bypassing
+fm-captain-hold.sh), then the Admiral's answer is recorded retroactively via
+`fm-captain-hold.sh answer <id> --decision-file ...` (the "repaired" path).
+
+Driven live against bin/fm-captain-hold.sh and bin/fm-dashboard.sh (a real,
+disposable, test-local dashboard server on a dynamically allocated port),
+using real tasks-axi and jq.
+
+=== On target commit 1f15618 (fix applied) ===
+== 1. hold a task (creates linked card) ==
+manual-outofband-call
+linked card: choose-the-fallback-datacenter-kcy0
+card status before:
+needs_action
+== 2. close the task OUT OF BAND via tasks-axi directly (bypassing fm-captain-hold.sh) ==
+ok: done manual-outofband-call -> Done
+== 3. retroactively record the Admiral's answer via fm-captain-hold.sh answer (the 'repaired' path) ==
+repaired: manual-outofband-call
+== 4. card status after the repaired answer ==
+status: review          <-- card correctly advances out of needs_action
+
+=== On pre-fix commit 70b8a4c (base for this review round) ===
+== 1. hold a task (creates linked card) ==
+manual-outofband-call
+linked card: choose-the-fallback-datacenter-ov6d
+card status before:
+needs_action
+== 2. close the task OUT OF BAND via tasks-axi directly (bypassing fm-captain-hold.sh) ==
+ok: done manual-outofband-call -> Done
+== 3. retroactively record the Admiral's answer via fm-captain-hold.sh answer (the 'repaired' path) ==
+repaired: manual-outofband-call
+== 4. card status after the repaired answer ==
+status: needs_action    <-- BUG: card left stuck, exactly the reported failure class
+
+Also ran the full targeted test file tests/fm-captain-hold-dashboard-card.test.sh
+against the target commit (real test-local dashboard server, real CLIs):
+all 14 cases passed, including the new
+test_repaired_answer_advances_the_card_to_review added by this change.
