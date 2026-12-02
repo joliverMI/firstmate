@@ -394,6 +394,27 @@ test_unreachable_board_at_answer_defers_the_advance_until_resumed() {
   pass "an unreachable board at answer time defers the card advance to a pending marker that resume-pending-cards later completes"
 }
 
+test_repaired_answer_advances_the_card_to_review() {
+  local home card_id card
+  home=$(make_home repaired-answer-review)
+  run_captain "$home" hold sample-outofband-call \
+    --title "Choose the fallback region" --reason "captain must choose a region" --repo sample \
+    >/dev/null || fail "could not create the region-choice captain-held task"
+  card_id=$(cat "$home/state/sample-outofband-call.hold-card")
+
+  tasks_in "$home" "done" sample-outofband-call >/dev/null \
+    || fail "could not reproduce the direct out-of-band close"
+
+  printf 'Go with the southern region.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-outofband-call --decision-file "$home/decision.txt" >/dev/null \
+    || fail "could not retroactively record the answer on the out-of-band-closed task"
+
+  card=$(card_json "$card_id") || fail "the linked card could not be read back after the retroactive answer"
+  printf '%s' "$card" | jq -e '.status == "review"' >/dev/null \
+    || fail "retroactively recording an answer on a task closed outside the script must advance its card to review: $card"
+  pass "answering a task closed outside the script (repaired) advances its card from needs_action to review, the same as an ordinary answer"
+}
+
 test_reconcile_close_advances_the_card_to_review() {
   local home card_id card
   home=$(make_home reconcile-close-card)
@@ -429,4 +450,5 @@ test_release_without_a_live_crew_advances_card_to_not_started
 test_release_with_a_live_crew_advances_card_to_working
 test_answer_leaves_a_card_already_moved_on_from_alone
 test_unreachable_board_at_answer_defers_the_advance_until_resumed
+test_repaired_answer_advances_the_card_to_review
 test_reconcile_close_advances_the_card_to_review
