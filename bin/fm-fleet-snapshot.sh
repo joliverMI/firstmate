@@ -39,6 +39,11 @@
 #     row carries null.
 #     captain_actionable means "waiting on the captain now" and is exactly
 #     hold_bucket == "live".
+#     A captain-held row also carries hold_tier (closeout, needed, or urgent)
+#     with hold_tier_source "recorded", or "needed" with "default" when its hold
+#     header records no valid tier, plus hold_squadron and hold_page from the
+#     same header (null when absent); bin/fm-captain-hold.sh owns that header.
+#     Every structured row carries origin, its body's `Origin: <id>` line or null.
 #     hold_age_days is the hold's age when computable, else null.
 #     Aging is a projection safety net only: the durable deferral remains
 #     re-holding with --until.
@@ -66,6 +71,10 @@
 #     useful return-channel supervision data; remote secondmates use "unknown"
 #     without a probe, and other tasks use "not_checked".
 #   scout_reports[]: present data/<id>/report.md pointers.
+#   captain_asks: {schema:"fm-captain-asks.v1",records[]} - every open ask of
+#     the captain in this home, from the captain_asks projection documented
+#     beside CAPTAIN_ASKS_JQ_DEFS below; bin/fm-waiting-on-you.sh joins it with
+#     each secondmate record's captain_asks.
 #   main_inventory: {valid,reason,orphan_in_flight[],unstructured_current_count} -
 #     main-home current-inventory checks shared with secondmate_home_summary_json
 #     (orphan structured in-flight ids with no state/<id>.meta, and unstructured
@@ -78,7 +87,8 @@
 #     failure reasons. Parent status and bounded terminal evidence are historical,
 #     untrusted supplements only and never override readable structured-home facts.
 #     Each structured-home record carries active_children, decisions_open, holds,
-#     queued, landed, endpoints, counts, and omitted. provenance.summary_source
+#     queued, landed, endpoints, counts, and omitted, plus captain_asks and
+#     captain_asks_schema (null when the home's summary predates them). provenance.summary_source
 #     distinguishes "local-ledger", "remote-ledger", and "remote-ledger-cache";
 #     freshness is "cached" only for the cache source, and observed_at/age_seconds
 #     come from the selected summary's generation. Every successfully sampled home also carries
@@ -144,6 +154,8 @@ FM_SNAPSHOT_SECONDMATE_MAX_BYTES=${FM_SNAPSHOT_SECONDMATE_MAX_BYTES:-262144}
 FM_SNAPSHOT_SECONDMATE_CHILDREN=${FM_SNAPSHOT_SECONDMATE_CHILDREN:-20}
 FM_SNAPSHOT_SECONDMATE_QUEUED=${FM_SNAPSHOT_SECONDMATE_QUEUED:-20}
 FM_SNAPSHOT_SECONDMATE_DECISIONS=${FM_SNAPSHOT_SECONDMATE_DECISIONS:-20}
+FM_SNAPSHOT_SECONDMATE_ASKS=${FM_SNAPSHOT_SECONDMATE_ASKS:-60}
+FM_SNAPSHOT_ASK_CHARS=${FM_SNAPSHOT_ASK_CHARS:-1000}
 FM_SNAPSHOT_TERMINAL_LINES=${FM_SNAPSHOT_TERMINAL_LINES:-8}
 FM_SNAPSHOT_TERMINAL_BYTES=${FM_SNAPSHOT_TERMINAL_BYTES:-4096}
 FM_SNAPSHOT_TERMINAL_TIMEOUT=${FM_SNAPSHOT_TERMINAL_TIMEOUT:-2}
@@ -176,6 +188,8 @@ validate_positive_bound FM_SNAPSHOT_SECONDMATE_MAX_BYTES "$FM_SNAPSHOT_SECONDMAT
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_CHILDREN "$FM_SNAPSHOT_SECONDMATE_CHILDREN"
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_QUEUED "$FM_SNAPSHOT_SECONDMATE_QUEUED"
 validate_positive_bound FM_SNAPSHOT_SECONDMATE_DECISIONS "$FM_SNAPSHOT_SECONDMATE_DECISIONS"
+validate_positive_bound FM_SNAPSHOT_SECONDMATE_ASKS "$FM_SNAPSHOT_SECONDMATE_ASKS"
+validate_positive_bound FM_SNAPSHOT_ASK_CHARS "$FM_SNAPSHOT_ASK_CHARS"
 validate_positive_bound FM_SNAPSHOT_TERMINAL_LINES "$FM_SNAPSHOT_TERMINAL_LINES"
 validate_positive_bound FM_SNAPSHOT_TERMINAL_BYTES "$FM_SNAPSHOT_TERMINAL_BYTES"
 validate_positive_bound FM_SNAPSHOT_TERMINAL_TIMEOUT "$FM_SNAPSHOT_TERMINAL_TIMEOUT"
@@ -229,6 +243,11 @@ queued with hold_reason, hold_kind, hold_until,
 hold_bucket, hold_age_days, and plural blocker fields for downstream
 projections. A captain hold is actionable only when every blocker is Done, any
 hold-until date has arrived, and an undated hold remains below the aging threshold.
+Every open captain ask in the home - each open captain hold of any bucket and
+each open keyed status decision - appears in captain_asks (schema
+fm-captain-asks.v1), bounded by FM_SNAPSHOT_SECONDMATE_ASKS (default 60) with
+the overflow disclosed in omitted, each ask text cut at FM_SNAPSHOT_ASK_CHARS
+(default 1000).
 Cross-home collection uses FM_SNAPSHOT_SECONDMATES (default 20, 0 lifts the
 count bound) and FM_SNAPSHOT_SECONDMATE_MAX_BYTES.
 Every sampled remote home's state/home-summary.json is fetched concurrently
@@ -329,20 +348,23 @@ crew_state_json() {  # <id> [<captured-meta>] [<captured-status>]
 }
 
 status_event_json() {  # <observed-status-log> [<contract-path>]
-  local log=$1 path=${2:-$1} present=0 raw='' verb='' note=''
+  local log=$1 path=${2:-$1} present=0 raw='' verb='' note='' modified=''
   if [ -f "$log" ]; then
     present=1
     raw=$(last_nonempty_line "$log" || true)
     verb=$(status_line_verb "$raw")
     note=$(status_line_note "$raw")
+    modified=$(file_mtime_epoch "$log")
   fi
+  case "$modified" in ''|*[!0-9]*) modified=null ;; esac
   jq -n \
     --arg path "$path" \
     --arg raw "$raw" \
     --arg verb "$verb" \
     --arg note "$note" \
     --argjson present "$(bool_json "$present")" \
-    '{path:$path,present:$present,kind:"event_history",last_event:{state:$verb,note:$note,raw:$raw}}'
+    --argjson modified "$modified" \
+    '{path:$path,present:$present,kind:"event_history",modified_epoch:$modified,last_event:{state:$verb,note:$note,raw:$raw}}'
 }
 
 first_pr_url_in_file() {  # <file>
@@ -465,12 +487,17 @@ backlog_json() {  # [<backlog-path>] - defaults to this home's $BACKLOG
              local_note:local_note($rest),
              raw:$line,
              body_lines:[],
+             body_first_blank:null,
              body_excerpt:null}
         end;
     reduce inputs as $line
       ({path:$path,present:true,records:[],section:null,order:0};
        if ($line | test("^##[[:space:]]+")) then
          .section = (($line | sub("^##[[:space:]]+";"") | trim) | section_state)
+       elif .section != null and ($line | trim) == ""
+            and (.records | length) > 0 and .records[-1].structured == true
+            and .records[-1].body_first_blank == null then
+         .records[-1].body_first_blank = (.records[-1].body_lines | length)
        elif .section == null or ($line | trim) == "" then
          .
        elif structured_row($line) then
@@ -487,7 +514,20 @@ backlog_json() {  # [<backlog-path>] - defaults to this home's $BACKLOG
     | .records |= map(
         if (.body_lines | length) > 0 then
           .hold_set = cap(.body_lines[0]; "^Captain hold set:[[:space:]]*(?<v>[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?)$")
+          | .hold_header = (
+              if .hold_set == null then {}
+              else
+                reduce (.body_lines[1:(.body_first_blank // (.body_lines | length))][]) as $l
+                  ({done:false,v:{}};
+                   if .done then .
+                   else ([$l | capture("^Captain hold (?<k>tier|squadron|page):[[:space:]]*(?<v>.*[^[:space:]])[[:space:]]*$")?] | .[0]) as $m
+                     | if $m == null then .done = true else .v[$m.k] = $m.v end
+                   end)
+                | .v
+              end)
+          | .origin = ([.body_lines[] | capture("^Origin:[[:space:]]*(?<v>[A-Za-z0-9._-]+)$")? | .v] | .[0] // null)
           | .body_excerpt = ((.body_lines | join(" "))[:240])
+        elif .structured then .origin = null
         else . end)
     | .records as $records
     | (reduce ($records[] | select(.structured)) as $record ({};
@@ -516,7 +556,17 @@ backlog_json() {  # [<backlog-path>] - defaults to this home's $BACKLOG
                     and .hold_age_days >= $age_days then "aged"
                else "live" end)
           | .captain_actionable = (.hold_bucket == "live")
-        else . end)
+          | (.hold_header.tier // null) as $tier
+          | .hold_tier = (if .hold_kind != "captain" then null
+                          elif ($tier == "closeout" or $tier == "needed" or $tier == "urgent") then $tier
+                          else "needed" end)
+          | .hold_tier_source = (if .hold_kind != "captain" then null
+                                 elif ($tier == "closeout" or $tier == "needed" or $tier == "urgent") then "recorded"
+                                 else "default" end)
+          | .hold_squadron = (if .hold_kind == "captain" and ((.hold_header.squadron // "") | test("^[A-Za-z0-9._-]+$")) then .hold_header.squadron else null end)
+          | .hold_page = (if .hold_kind == "captain" and ((.hold_header.page // "") | test("^https?://[^[:space:]\"<>]+$")) then .hold_header.page else null end)
+          | del(.hold_header, .body_first_blank)
+        else del(.hold_header, .body_first_blank) end)
     | del(.section,.order)
   ' < "$backlog"
 }
@@ -906,6 +956,88 @@ main_inventory_json() {  # <backlog-json-file> <tasks-json-file>
       }'
 }
 
+# Every open ask of the captain in ONE home, as `fm-captain-asks.v1` records:
+# each open captain hold (any hold_bucket) and each open keyed status decision
+# from the authoritative fold already reconciled into tasks[].hints. This is the
+# one projection both the home summary (captain_asks) and the main snapshot's
+# top-level captain_asks use; bin/fm-waiting-on-you.sh joins them fleet-wide.
+# Fields: kind (hold|decision), id, key, verb, relayed_from (the secondmate id
+# when the decision sits on a kind=secondmate task's status log, else null),
+# title, ask, project, squadron, tier, tier_source, link, raised_epoch,
+# raised_exact, hold_bucket, hold_until, blocked_by.
+# tier is the hold header's recorded tier, defaulting to "needed"; a status
+# decision carries no tier and is always "needed". squadron is the recorded
+# hold squadron, else the task itself, its recorded Origin, or a blocker when
+# that id names a squadron leader by the `-lead` task-id convention, else "".
+# link is the recorded hold page, else the ask text's first claude.ai artifact
+# URL, else its first http(s) URL, trailing punctuation dropped. A decision on a
+# kind=secondmate task is that secondmate's relayed escalation: its project is
+# "" because the secondmate's own metadata names no project of the ask.
+# raised_epoch is the hold-set stamp (exact) or since date; a status decision
+# has no timestamped line, so it carries its status log's last-modified time,
+# the latest moment it can have been raised, with raised_exact false.
+# Records run urgent, needed, closeout, oldest first, so a bounded export keeps
+# the asks that matter most.
+# shellcheck disable=SC2016 # a jq program, expanded by jq rather than the shell.
+CAPTAIN_ASKS_JQ_DEFS='
+def captain_asks($backlog; $tasks; $ask_chars):
+  def ask_trunc($n):
+    tostring | gsub("[[:space:]]+"; " ") | gsub("^ | $"; "")
+    | if length > $n then .[:$n] + "…" else . end;
+  def lead_id: type == "string" and test("^[A-Za-z0-9._-]+-lead$");
+  def first_url:
+    if type != "string" then null
+    else ([scan("https?://[^[:space:])\"<>]+") | sub("[.,;:!?]+$"; "")]
+          | (map(select(test("^https://claude[.]ai/artifact/"))) + .) | .[0]) end;
+  def note_text: (. // "") | tostring | sub("^corr=[0-9A-Fa-f]{16}[[:space:]]+"; "");
+  def epoch_of:
+    if type != "string" then null
+    elif test("T") then (try fromdateiso8601 catch null)
+    else (try ((. + "T00:00:00Z") | fromdateiso8601) catch null) end;
+  ([$backlog.records[]? | select(.structured == true and (.id | type) == "string") | {key:.id,value:.}]
+   | from_entries) as $rows
+  | [ $backlog.records[]?
+      | select(.structured == true and .state != "done" and .hold_kind == "captain" and .hold_reason != null)
+      | {kind:"hold",id,key:.id,verb:"captain-hold",relayed_from:null,
+         title:((.title // .id) | ask_trunc(200)),
+         ask:(.hold_reason | ask_trunc($ask_chars)),
+         project:(.repo // ""),
+         squadron:(if (.hold_squadron // "") != "" then .hold_squadron
+                   elif (.id | lead_id) then .id
+                   elif (.origin | lead_id) then .origin
+                   else ([(.blocked_by_ids // [])[] | select(lead_id)] | .[0] // "") end),
+         tier:(.hold_tier // "needed"),
+         tier_source:(.hold_tier_source // "default"),
+         link:(.hold_page // (.hold_reason | first_url)),
+         raised_epoch:((.hold_set // .since) | epoch_of),
+         raised_exact:(.hold_set != null),
+         hold_bucket:(.hold_bucket // null),
+         hold_until:(.hold_until // null),
+         blocked_by:(.unresolved_blocker_ids // [])} ]
+  + [ $tasks[]? as $t
+      | ($rows[$t.id] // null) as $row
+      | ($t.hints.open_decisions // [])[]
+      | {kind:"decision",id:$t.id,key,verb,
+         relayed_from:(if $t.kind == "secondmate" then $t.id else null end),
+         title:(($row.title // $t.id) | ask_trunc(200)),
+         ask:(.summary | note_text | ask_trunc($ask_chars)),
+         project:(if $t.kind == "secondmate" then ""
+                  else (($row.repo // (($t.project // "") | sub("/+$"; "") | split("/") | last)) // "") end),
+         squadron:(if ($t.id | lead_id) then $t.id
+                   elif ($row.origin | lead_id) then $row.origin
+                   else "" end),
+         tier:"needed",
+         tier_source:"default",
+         link:(.summary | note_text | first_url),
+         raised_epoch:($t.paths.status_log.modified_epoch // null),
+         raised_exact:false,
+         hold_bucket:null,
+         hold_until:null,
+         blocked_by:[]} ]
+  | sort_by([(if .tier == "urgent" then 0 elif .tier == "needed" then 1 else 2 end),
+             (.raised_epoch == null), (.raised_epoch // 0)]);
+'
+
 # Project one home's canonical structured inventory into the bounded shape a
 # validated parent read needs.
 # This mode never reads parent events or terminal text and never aggregates
@@ -918,9 +1050,11 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
     --argjson child_n "$FM_SNAPSHOT_SECONDMATE_CHILDREN" \
     --argjson queued_n "$FM_SNAPSHOT_SECONDMATE_QUEUED" \
     --argjson decisions_n "$FM_SNAPSHOT_SECONDMATE_DECISIONS" \
+    --argjson asks_n "$FM_SNAPSHOT_SECONDMATE_ASKS" \
+    --argjson ask_chars "$FM_SNAPSHOT_ASK_CHARS" \
     --argjson landed_n "$FM_SNAPSHOT_SECONDMATE_LANDED_PER_HOME" \
     --slurpfile backlog "$1" \
-    --slurpfile tasks "$2" '
+    --slurpfile tasks "$2" "$CAPTAIN_ASKS_JQ_DEFS"'
     ($backlog[0]) as $backlog
     | ($tasks[0]) as $tasks
     | def trunc($n):
@@ -1019,6 +1153,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
     | (if ($strict_invalidities | length) > 0 then $strict_invalidities[0] | del(.reason)
        elif ($unknown_children | length) > 0 then {kind:"child_current_unavailable",ids:($unknown_children | map(.id))}
        else {kind:null,ids:[]} end) as $invalidity
+    | captain_asks($backlog; $tasks; $ask_chars) as $asks_all
     | (if ($valid | not)
           and (($unknown_children | length) > 0
                or (["orphan_in_flight","unowned_current","terminal_in_flight"]
@@ -1040,6 +1175,8 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         state:$state,
         active_children:$active_all[:$child_n],
         decisions_open:$decisions_all[:$decisions_n],
+        captain_asks_schema:"fm-captain-asks.v1",
+        captain_asks:$asks_all[:$asks_n],
         holds:$holds_all[:$queued_n],
         queued:([$queued_all[] | {id:(.id | trunc(120)),title:(.title | trunc(120)),
           blocked_by:((.blocked_by // null) | if . == null then null else trunc(120) end),
@@ -1060,6 +1197,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         counts:{
           active_children:($active_all | length),
           decisions_open:($decisions_all | length),
+          captain_asks:($asks_all | length),
           holds:($holds_all | length),
           queued:($queued_all | length),
           landed:($landed_all | length),
@@ -1068,6 +1206,7 @@ secondmate_home_summary_json() {  # <backlog-json-file> <tasks-json-file>
         omitted:[
           (if ($active_all | length) > $child_n then {surface:"active_children",count:(($active_all | length) - $child_n)} else empty end),
           (if ($decisions_all | length) > $decisions_n then {surface:"decisions_open",count:(($decisions_all | length) - $decisions_n)} else empty end),
+          (if ($asks_all | length) > $asks_n then {surface:"captain_asks",count:(($asks_all | length) - $asks_n)} else empty end),
           (if ($queued_all | length) > $queued_n then {surface:"queued",count:(($queued_all | length) - $queued_n)} else empty end),
           (if ($tasks | length) > $child_n then {surface:"endpoints",count:(($tasks | length) - $child_n)} else empty end),
           (if $landed_n > 0 and ($landed_all | length) > $landed_n then {surface:"landed",count:(($landed_all | length) - $landed_n)} else empty end)
@@ -1811,6 +1950,7 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
          freshness:{status:$summary_freshness,observed_at:$observed,age_seconds:$summary_age},
          active_children:$summary.active_children,
          decisions_open:$summary.decisions_open,holds:$summary.holds,queued:$summary.queued,
+         captain_asks_schema:($summary.captain_asks_schema // null),captain_asks:($summary.captain_asks // null),
          landed:$summary.landed,endpoints:$summary.endpoints,counts:$summary.counts,omitted:$summary.omitted,
          parent_event:{raw:$event_raw,note:$event_note,age_seconds:$event_age,open_activities:$activities,open_decisions:$decisions,activity_scan:$activity_scan,reconciliation:$reconciliation},
          terminal_evidence:$terminal,contradiction:$contradiction}' >> "$records_file" || return 1
@@ -1843,6 +1983,7 @@ secondmate_current_json() {  # <parent-tasks-json-file> <output-file>
          provenance:{selected:$provenance,structured_home:($home | if . == "" then null else . end),parent_event_role:"fallback-only-not-current"},
          freshness:{status:$freshness,observed_at:$observed,age_seconds:$event_age},
          active_children:[],decisions_open:[],holds:[],queued:[],landed:[],endpoints:[],counts:{active_children:0,decisions_open:0,holds:0,queued:0,landed:0,endpoints:0},omitted:[],
+         captain_asks_schema:null,captain_asks:null,
          parent_event:{raw:$event_raw,note:$event_note,age_seconds:$event_age,open_activities:$activities,open_decisions:$decisions,activity_scan:$activity_scan},
          terminal_evidence:$terminal,contradiction:false}' >> "$records_file" || return 1
     fi
@@ -1941,7 +2082,8 @@ jq -n \
   --slurpfile scout_reports "$SCOUT_REPORTS_JSON_FILE" \
   --slurpfile secondmate_current "$SECONDMATE_CURRENT_JSON_FILE" \
   --slurpfile secondmate_landed "$SECONDMATE_LANDED_JSON_FILE" \
-  '($backlog[0]) as $backlog
+  --argjson ask_chars "$FM_SNAPSHOT_ASK_CHARS" \
+  "$CAPTAIN_ASKS_JQ_DEFS"'($backlog[0]) as $backlog
    | ($tasks[0]) as $tasks
    | ($main_inventory[0]) as $main_inventory
    | ($scout_reports[0]) as $scout_reports
@@ -1959,6 +2101,7 @@ jq -n \
      tasks:($tasks | map(. + {backlog:backlog_by_id(.id)})),
      main_inventory:$main_inventory,
      scout_reports:($scout_reports | map(. + {kind:report_kind(.id)})),
+     captain_asks:{schema:"fm-captain-asks.v1",records:captain_asks($backlog; $tasks; $ask_chars)},
      secondmate_current:$secondmate_current,
      secondmate_landed:$secondmate_landed,
      secondmate_guidance:{

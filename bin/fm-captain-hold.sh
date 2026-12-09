@@ -22,7 +22,8 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--card-plan <plan>] [--card-captain <id>] [--await-path <path>]
+#     [--card-plan <plan>] [--card-captain <id>] [--await-path <path>] \
+#     [--tier closeout|needed|urgent] [--squadron <lead-task-id>] [--page <url>]
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
 #   fm-captain-hold.sh reconcile-requests --source-id <source-id> --source <provenance>   (task ids on stdin)
@@ -49,6 +50,24 @@
 # A task already closed is refused rather than reopened. `--until` records the
 # captain's own deferral date through `tasks-axi hold --until`, so a "revisit
 # later" answer is stored as a date instead of a live card.
+#
+# THE HOLD HEADER: TIER, SQUADRON, AND PAGE.
+# The hold-set stamp heads the body, and three optional attribute lines sit
+# directly beneath it: `Captain hold tier: <tier>` from `--tier`, `Captain hold
+# squadron: <lead-task-id>` from `--squadron`, and `Captain hold page: <url>`
+# from `--page`. The tier says what kind of wait this is for the captain:
+# `closeout` is feedback on completed work so it can close, `needed` means work
+# cannot continue or the project cannot finish without him, and `urgent` means
+# substantial work is waiting behind it. An absent tier reads as `needed`, so
+# every hold already on disk keeps listing unchanged; this script never infers a
+# tier, the invoking firstmate or Captain chooses it. `--squadron` names the
+# squadron leader task the call sits under, and `--page` the ask's own page
+# (a published artifact or other http(s) URL). Retrying an active hold keeps
+# every attribute it does not restate, so re-running `hold` with a new `--tier`
+# is how a tier changes; re-holding released work starts a fresh header. The
+# header stays on top while an answer closes, then leaves with the stamp.
+# bin/fm-fleet-snapshot.sh reads these lines; bin/fm-waiting-on-you.sh lists
+# them across the fleet.
 #
 # EVERY CAPTAIN HOLD CARRIES EXACTLY ONE BOARD CARD.
 # `hold` also creates or reuses a Fleet Dashboard card for the task, through
@@ -767,22 +786,77 @@ body_hold_set_timestamp() {  # <decoded-task-body>
     | head -1
 }
 
-write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existing-0-or-1>
-  local id=$1 body=$2 hold_set=$3 preserve=$4 existing new_body tmp
+# The hold header: the hold-set stamp on the body's first line, then, directly
+# beneath it with no blank line between, the optional attribute lines this
+# lifecycle recorded - `Captain hold tier: <closeout|needed|urgent>`,
+# `Captain hold squadron: <lead-task-id>`, and `Captain hold page: <url>`, in
+# that order. Attribute lines are recognized only in that position, so the same
+# words anywhere else in a body are ordinary content. A body with no stamp has
+# no header at all.
+HOLD_HEADER_SET=
+HOLD_HEADER_TIER=
+HOLD_HEADER_SQUADRON=
+HOLD_HEADER_PAGE=
+HOLD_HEADER_REST=
+
+hold_header_parse() {  # <decoded-task-body>; sets HOLD_HEADER_* and HOLD_HEADER_REST
+  local rest line
+  HOLD_HEADER_TIER=
+  HOLD_HEADER_SQUADRON=
+  HOLD_HEADER_PAGE=
+  HOLD_HEADER_REST=$1
+  HOLD_HEADER_SET=$(body_hold_set_timestamp "$1")
+  [ -n "$HOLD_HEADER_SET" ] || return 0
+  rest=${1#"Captain hold set: $HOLD_HEADER_SET"}
+  while :; do
+    case "$rest" in
+      $'\n'"Captain hold tier: "*|$'\n'"Captain hold squadron: "*|$'\n'"Captain hold page: "*) ;;
+      *) break ;;
+    esac
+    rest=${rest#$'\n'}
+    line=${rest%%$'\n'*}
+    rest=${rest#"$line"}
+    case "$line" in
+      "Captain hold tier: "*) HOLD_HEADER_TIER=${line#"Captain hold tier: "} ;;
+      "Captain hold squadron: "*) HOLD_HEADER_SQUADRON=${line#"Captain hold squadron: "} ;;
+      "Captain hold page: "*) HOLD_HEADER_PAGE=${line#"Captain hold page: "} ;;
+    esac
+  done
+  case "$rest" in
+    $'\n\n'*) rest=${rest#$'\n\n'} ;;
+    $'\n'*) rest=${rest#$'\n'} ;;
+  esac
+  HOLD_HEADER_REST=$rest
+}
+
+hold_header_render() {  # <timestamp> <tier> <squadron> <page>
+  printf 'Captain hold set: %s' "$1"
+  [ -z "$2" ] || printf '\nCaptain hold tier: %s' "$2"
+  [ -z "$3" ] || printf '\nCaptain hold squadron: %s' "$3"
+  [ -z "$4" ] || printf '\nCaptain hold page: %s' "$4"
+}
+
+# Write the hold header. Retrying an active hold (preserve=1) keeps its
+# timestamp and every attribute the caller does not restate; a new lifecycle
+# (preserve=0) starts from the new timestamp and only the attributes given.
+write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existing-0-or-1> <tier> <squadron> <page>
+  local id=$1 body=$2 hold_set=$3 preserve=$4 tier=$5 squadron=$6 page=$7 header new_body tmp
   body=$(decode_shown_value "$body") \
     || fail "could not decode the existing body for $id"
-  existing=$(body_hold_set_timestamp "$body")
-  if [ "$preserve" = 1 ] && [ -n "$existing" ]; then
+  hold_header_parse "$body"
+  if [ "$preserve" = 1 ] && [ -n "$HOLD_HEADER_SET" ]; then
+    hold_set=$HOLD_HEADER_SET
+    [ -n "$tier" ] || tier=$HOLD_HEADER_TIER
+    [ -n "$squadron" ] || squadron=$HOLD_HEADER_SQUADRON
+    [ -n "$page" ] || page=$HOLD_HEADER_PAGE
+  fi
+  header=$(hold_header_render "$hold_set" "$tier" "$squadron" "$page")
+  if [ -n "$HOLD_HEADER_SET" ] \
+    && [ "$header" = "$(hold_header_render "$HOLD_HEADER_SET" "$HOLD_HEADER_TIER" "$HOLD_HEADER_SQUADRON" "$HOLD_HEADER_PAGE")" ]; then
     return 0
   fi
-  if [ -n "$existing" ]; then
-    body=${body#"Captain hold set: $existing"}
-    case "$body" in
-      $'\n\n'*) body=${body#$'\n\n'} ;;
-      $'\n'*) body=${body#$'\n'} ;;
-    esac
-  fi
-  new_body=$(printf 'Captain hold set: %s' "$hold_set")
+  body=$HOLD_HEADER_REST
+  new_body=$header
   if [ -n "$body" ]; then
     new_body=$(printf '%s\n\n%s' "$new_body" "$body")
   fi
@@ -943,8 +1017,29 @@ retire_await_watch() {  # <task-id>
   rm -f -- "$f"
 }
 
+# The optional hold attributes. Each is validated here because it is stored on
+# one header line of the task body and read back by structured projections.
+validate_hold_attributes() {  # <tier> <squadron> <page>
+  case "$1" in
+    ''|closeout|needed|urgent) : ;;
+    *) fail "--tier must be closeout, needed, or urgent: $1" ;;
+  esac
+  [ -z "$2" ] || validate_slug squadron "$2"
+  [ -n "$3" ] || return 0
+  validate_one_line page "$3"
+  case "$3" in
+    https://?*|http://?*) : ;;
+    *) fail "--page must be an http(s) URL: $3" ;;
+  esac
+  case "$3" in
+    *[[:space:]]*|*'"'*|*'<'*|*'>'*|*\\*) fail "--page must be one URL with no spaces, quotes, or angle brackets: $3" ;;
+  esac
+  [ "${#3}" -le 2048 ] || fail "--page must be at most 2048 characters"
+}
+
 command_hold() {
   local id=${1:-} title='' reason='' repo='' origin='' until='' card_plan='' card_captain='firstmate' await_path=''
+  local tier='' squadron='' page=''
   local show state existing_title body='' hold_kind hold_set occurrence title_for_card
   local existing_hold_kind='' existing_held='' preserve_hold_set=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
@@ -959,11 +1054,15 @@ command_hold() {
       --card-plan) shift; card_plan=${1:-} ;;
       --card-captain) shift; card_captain=${1:-} ;;
       --await-path) shift; await_path=${1:-} ;;
+      --tier) shift; tier=${1:-} ;;
+      --squadron) shift; squadron=${1:-} ;;
+      --page) shift; page=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
   done
   validate_slug task-id "$id"
+  validate_hold_attributes "$tier" "$squadron" "$page"
   validate_one_line reason "$reason"
   case "$reason" in *'('*|*')'*) fail "reason must not contain parentheses (tasks-axi hold contract)" ;; esac
   if [ -n "$card_plan" ]; then
@@ -1022,7 +1121,8 @@ command_hold() {
   # snapshot may see the harmless stamp by itself, but can never see a newly
   # held task without the timestamp that defines this hold lifecycle's age.
   show=$(task_show "$id") || fail "task $id disappeared before recording its hold-set stamp"
-  write_hold_set_stamp "$id" "$(show_field "$show" body)" "$hold_set" "$preserve_hold_set"
+  write_hold_set_stamp "$id" "$(show_field "$show" body)" "$hold_set" "$preserve_hold_set" \
+    "$tier" "$squadron" "$page"
   show=$(task_show "$id") || fail "task $id disappeared while recording its hold-set stamp"
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id did not retain its hold-set stamp"
@@ -1053,22 +1153,21 @@ command_hold() {
   printf '%s\n' "$id"
 }
 
-# Record a resolution block beneath any leading active hold-set stamp,
-# preserving the previous body below it and archiving the pristine original.
-# Successful closure removes the stamp to restore resolution-first ordering.
+# Record a resolution block beneath any leading active hold header (stamp plus
+# attribute lines), preserving the previous body below it and archiving the
+# pristine original. Successful closure removes the whole header to restore
+# resolution-first ordering.
 write_resolution_record() {  # <task-id> <mode> <shown-body>
-  local id=$1 mode=$2 body=$3 new_body tmp hold_set
+  local id=$1 mode=$2 body=$3 new_body tmp
   new_body=$(resolution_block "$mode")
   body=$(decode_shown_value "$body") \
     || fail "could not decode the existing body for $id"
-  hold_set=$(body_hold_set_timestamp "$body")
-  if [ -n "$hold_set" ]; then
-    body=${body#"Captain hold set: $hold_set"}
-    case "$body" in
-      $'\n\n'*) body=${body#$'\n\n'} ;;
-      $'\n'*) body=${body#$'\n'} ;;
-    esac
-    new_body=$(printf 'Captain hold set: %s\n\n%s' "$hold_set" "$new_body")
+  hold_header_parse "$body"
+  if [ -n "$HOLD_HEADER_SET" ]; then
+    body=$HOLD_HEADER_REST
+    new_body=$(printf '%s\n\n%s' \
+      "$(hold_header_render "$HOLD_HEADER_SET" "$HOLD_HEADER_TIER" "$HOLD_HEADER_SQUADRON" "$HOLD_HEADER_PAGE")" \
+      "$new_body")
   fi
   if [ -n "$body" ]; then
     new_body=$(printf '%s\n\n%s' "$new_body" "$body")
@@ -1097,17 +1196,13 @@ close_answered() {  # <task-id> <release-0-or-1>
 }
 
 remove_interrupted_answer_stamp() {  # <task-id>
-  local id=$1 show body existing tmp
+  local id=$1 show body tmp
   show=$(task_show "$id") || fail "task $id disappeared after closing"
   body=$(decode_shown_value "$(show_field "$show" body)") \
     || fail "could not decode the closed body for $id"
-  existing=$(body_hold_set_timestamp "$body")
-  [ -n "$existing" ] || return 0
-  body=${body#"Captain hold set: $existing"}
-  case "$body" in
-    $'\n\n'*) body=${body#$'\n\n'} ;;
-    $'\n'*) body=${body#$'\n'} ;;
-  esac
+  hold_header_parse "$body"
+  [ -n "$HOLD_HEADER_SET" ] || return 0
+  body=$HOLD_HEADER_REST
   tmp=$(umask 077; mktemp "${TMPDIR:-/tmp}/fm-captain-hold-normalize.XXXXXX") \
     || fail "cannot stage the closed body for $id"
   if ! printf '%s\n' "$body" > "$tmp" \

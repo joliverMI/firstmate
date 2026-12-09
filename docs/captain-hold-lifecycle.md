@@ -13,6 +13,8 @@ It never reads report bodies, review artifacts, terminal output, or chat.
 The `hold` subcommand is the mandatory captain-hold creation path: it uses an existing task or creates one when nothing exists to hold, records its UTC hold-set timestamp as the leading line of the task body, then invokes the underlying tasks-axi hold operation and verifies both records.
 Publishing the stamp first ensures a snapshot cannot observe a newly captain-held task without the timestamp that defines its age.
 Retries of an active hold preserve its hold-set timestamp, while re-holding released work starts a new timestamped lifecycle; a closed task is refused rather than reopened, and `--until` stores the captain's own deferral date through tasks-axi's date gate.
+Directly beneath the stamp, the hold header may carry `Captain hold tier:`, `Captain hold squadron:`, and `Captain hold page:` lines from `hold --tier`, `--squadron`, and `--page`; the tier is `closeout`, `needed`, or `urgent`, chosen by the invoking firstmate or Captain and never inferred, and a hold without one reads as `needed`.
+A retry keeps every attribute it does not restate, re-holding released work starts a fresh header, and the header leaves with the stamp when an answer closes the call.
 
 The `answer` subcommand records the captain's exact words and closes the call in the same act.
 It requires a non-empty captain decision file of at most 8192 bytes, durably writes a resolution block carrying the decision digest and a `Resolution mode:` while retaining the leading hold-set stamp until `tasks-axi done` or, under `answer --release`, `tasks-axi unhold` succeeds, then restores the successful record's resolution-first body ordering (the previous body remains preserved below the block and archived through tasks-axi `--archive-body`).
@@ -150,6 +152,8 @@ Existing undated holds without a hold-set stamp fall back to the task's `since` 
 That aging is a projection safety net only.
 The durable deferral remains re-holding with `--until`.
 Its secondmate-home summary classifies an actionable captain hold as `captain_decision` and preserves every captain hold in the bounded queued inventory of the owning home.
+It also reads the hold header into `hold_tier`, `hold_tier_source`, `hold_squadron`, and `hold_page`, and projects every open captain hold of any bucket together with every open keyed status decision into `captain_asks` (schema `fm-captain-asks.v1`), both in the main snapshot and in each home summary under `FM_SNAPSHOT_SECONDMATE_ASKS`.
+`bin/fm-waiting-on-you.sh` joins those per-home lists into the one fleet-wide "Waiting on you" page, discloses any home it could not read, and inspects no prose of its own beyond the URL it takes as an ask's link when no page was recorded.
 
 `bin/fm-bearings-snapshot.sh` places each captain hold by its `hold_bucket` and inspects no prose of its own.
 A `live` hold is a default Captain's Call entry.
@@ -162,6 +166,7 @@ Three accepted limits remain deliberate:
 - A remote or secondmate hold retains the producer home's age and aging decision from the summary's capture time and threshold rather than being recomputed by the parent.
 - A rare concurrent answer-close and re-hold race can leave the newly re-held task without its age basis.
 - Cross-home summaries remain bounded by `FM_SNAPSHOT_SECONDMATE_DECISIONS` and `FM_SNAPSHOT_SECONDMATE_QUEUED`; a remote deferred hold beyond those bounds is not exported, so it can be neither gated nor revealed.
+  `captain_asks` has its own `FM_SNAPSHOT_SECONDMATE_ASKS` bound, and the "Waiting on you" page states how many asks a home's summary left out.
 
 Re-holding through the wrapper with `--until` remains the durable fix rather than relying on the projection safety net.
 Recently Landed excludes a record that closed while still held for the captain (surviving `hold-kind: captain` on a Done row), so answered questions do not masquerade as shipped work; a work item released before completion keeps no hold annotations and lands normally.
@@ -200,7 +205,7 @@ The shim recognizes an exact replay of a pre-collapse routed resolution by its h
 
 ## Verification record
 
-Verification date: 2026-09-03, extended 2026-10-31 for the mechanical board-card link, approval reverse-lookup, and deliverable watch.
+Verification date: 2026-09-03, extended 2026-10-31 for the mechanical board-card link, approval reverse-lookup, and deliverable watch, and 2026-12-09 for the hold header and the "Waiting on you" page.
 
 `tests/fm-captain-hold-dashboard-card.test.sh` is the focused end-to-end regression suite for that extension, driven only through `fm-captain-hold.sh`'s and `fm-dashboard.sh`'s public CLIs against a real, test-local dashboard server (the same per-file ephemeral-server isolation `tests/fm-dashboard-card-link.test.sh` uses, so it never risks reaching a real board). It proves: a captain hold auto-creates a `needs-action` card carrying its reason; `--card-plan` creates a `needs-review` card carrying the plan instead; re-holding the same task id reuses the linked card rather than duplicating it, and best-effort re-syncs the reason while the card is still unresolved; a board the home cannot reach defers the link to a pending marker without failing the hold, and `resume-pending-cards` completes that link once the board is reachable again; `card-task` reverse-looks-up a linked card id to its held task and resolves nothing for an id this home never linked; `--await-path` arms a deliverable watch that `answer` retires once the hold closes; and re-holding the same task id with a changed `--await-path` retires the stale watch and arms a fresh one scoped to the new path.
 
@@ -215,6 +220,9 @@ The captured-source coverage proves Lavish deduplicates each card before separat
 The board's half is pinned in `tests/fm-bearings-board.test.sh`: every published decision card carries exactly one reconcile option, authored options reserve that value across every card type, recommendations name authored options, a decision card whose structured subject appears in the payload's landed rows is dropped while a genuinely open one is kept even when an unrelated landed id contains its key after a newline, a build requires a fresh authoritative listed-open result before binding or arming, a reopen retires the pre-reopen source generation and waits for a fresh live listener, and a rebuild of an already-armed board with no live listener starts one.
 That suite drives its Lavish session through a protocol-shaped stub, and `tests/fm-bearings-board-lavish-live-e2e.test.sh` is the default-on capability guard for the installed provider; [`verification/process-event-sources.md`](verification/process-event-sources.md) owns the version-scoped evidence.
 `tests/fm-procevent.test.sh` pins the ownership half: a dead generation whose recorded state-root identity no longer matches is reclaimed by reconcile into a replacement that actually runs, `retire` releases the same claim instead of refusing, and neither a live generation nor a crashed leader whose owned group survives is reclaimed under that same drift.
+
+The hold header is pinned in `tests/fm-captain-hold-lifecycle.test.sh`: a tier, squadron, and page round-trip through the snapshot, survive a retry that does not restate them, change when restated, refuse an unknown tier or a non-web page, leave with the stamp on answer, and reset when released work is re-held, while a header-less hold reads as `needed` and prose below the header is never read as a tier.
+`tests/fm-waiting-on-you.test.sh` drives the collector over a fixture fleet - tiered, untiered, legacy, answered, and released holds, open and resolved crew decisions, a current local secondmate, an older-summary secondmate, and an unreachable remote - and proves every open ask lists once in tier then age order with its captain, squadron, project, and link, answered, released, resolved, home-internal, and duplicate records stay off, the unreachable and older homes become notices, and no secondmate home is written; it renders that output and proves the artifact page rules, inert escaping of markup in data, and per-tier empty states.
 
 `tests/fm-classify-decision-key.test.sh` pins `status_key_closing_verb` itself: it separates a resolution from the durable-transfer close and from a still-open key, reports the last real transition across re-openings and both key positions, and treats a prose mention as no transition.
 
