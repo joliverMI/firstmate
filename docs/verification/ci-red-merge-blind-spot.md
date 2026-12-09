@@ -11,7 +11,9 @@ Run-by-run and job-by-job chronology for the incident that prompted this record 
 ## The gap: nothing here can stop or announce a red merge
 
 `main` has no branch protection and no required status checks configured at all: `GET repos/joliverMI/firstmate/branches/main/protection` returns 404 `Branch not protected` (verified 2026-08-21).
-`.github/workflows/ci.yml` runs on `push` to `main` (after a merge already landed) and on `pull_request`, and neither is a gate: with no required status check configured, nothing blocks a merge regardless of what either run reported.
+At the time of this investigation, `.github/workflows/ci.yml` ran on `push` to `main` (after a merge already landed) and on `pull_request`, and neither was a gate: with no required status check configured, nothing blocked a merge regardless of what either run reported.
+As of the CI-minutes change on 2026-12-09, `ci.yml` no longer has a push-to-main trigger at all (see its own header comment); the only non-PR run against `main` is now the weekly schedule plus manual dispatch.
+The underlying gap this record names - no branch protection, no required status checks - is unchanged, and the weekly cadence makes the detection delay for a red `main` larger, not smaller.
 
 A `pull_request` run is not blind to `main`, and this record does not claim otherwise.
 `actions/checkout@v6` in `.github/workflows/ci.yml` sets no `ref:`, so the run checks out `refs/pull/N/merge` - the PR's head already merged into `main`'s tip at that moment.
