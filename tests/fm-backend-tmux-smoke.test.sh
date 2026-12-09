@@ -61,6 +61,14 @@ chmod +x "$SHIM_DIR/tmux"
 PATH="$SHIM_DIR:$PATH"
 export PATH
 
+# A private, empty HOME for the private server: every task window below opens
+# its shell in "$HOME" as a login shell, so the runner account's own startup
+# files, tmux config, and home directory contents must not decide whether that
+# shell comes up. This suite proves the adapter, not the host account's shell.
+HOME="$SHIM_DIR/home"
+mkdir -p "$HOME"
+export HOME
+
 # shellcheck source=/dev/null
 . "$ROOT/bin/fm-backend.sh"
 fm_backend_source tmux || fail "fm_backend_source tmux failed"
@@ -73,6 +81,11 @@ TARGET="$SESSION:$WINDOW"
 
 tmux new-session -d -s "$SESSION" -x 200 -y 50 \
   || fail "real tmux: new-session failed"
+# Keep a task pane whose shell exits on screen as a dead pane instead of
+# destroying its window, so a shell that never becomes ready is reported with
+# its exit status and last output rather than only as a vanished window.
+tmux set-option -gw remain-on-exit on \
+  || fail "real tmux: could not keep exited task panes for diagnosis"
 fm_backend_tmux_create_task "$SESSION" "$WINDOW" "$HOME" \
   || fail "fm_backend_tmux_create_task failed to create the task window"
 tmux list-windows -t "$SESSION" -F '#{window_name}' | grep -qx "$WINDOW" \
@@ -93,6 +106,7 @@ pass "real tmux: fm_backend_tmux_create_task creates a window and refuses a dupl
 # until the shell acknowledges it.
 SHELL_READY=false
 for _ in $(seq 1 100); do
+  [ "$(tmux display-message -p -t "$TARGET" '#{pane_dead}' 2>/dev/null)" = 1 ] && break
   tmux send-keys -t "$TARGET" C-c
   tmux send-keys -t "$TARGET" -l "printf 'shell-%s\\n' ready"
   tmux send-keys -t "$TARGET" Enter
@@ -101,7 +115,15 @@ for _ in $(seq 1 100); do
     break
   fi
 done
-[ "$SHELL_READY" = true ] || fail "the tmux task shell did not become ready"
+if [ "$SHELL_READY" != true ]; then
+  diag=$(
+    printf 'SHELL=%s HOME=%s\n' "${SHELL:-}" "$HOME"
+    tmux list-panes -s -t "$SESSION" \
+      -F '#{window_name} pid=#{pane_pid} dead=#{pane_dead} status=#{pane_dead_status} signal=#{pane_dead_signal} cmd=#{pane_current_command} path=#{pane_current_path}' 2>&1
+    tmux capture-pane -p -t "$TARGET" -S -40 2>&1
+  )
+  fail "the tmux task shell did not become ready"$'\n'"$diag"
+fi
 
 tmux send-keys -t "$TARGET" "cd /tmp && PS1='smoke\$ ' && clear && printf 'setup-%s\\n' ready" Enter
 wait_for_capture_text "$TARGET" "setup-ready" || fail "the tmux task shell did not complete setup"

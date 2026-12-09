@@ -1,24 +1,32 @@
 name: CI
 
+# Actions minutes budget: GitHub disabled Actions on this fork once for usage
+# scale, so every trigger here must earn its runner time.
+# - Pull requests run the suite; there is no push-to-main trigger, because a
+#   squash merge lands a tree whose suite already ran on the PR head.
+#   The weekly schedule (and manual dispatch) re-runs main to catch drift
+#   between PRs that each passed against an older base.
+# - A newer push to the same PR cancels the superseded run.
+# - The long lanes (portable serial shards and Herdr) wait for the quick lanes
+#   and run only when they pass; a draft PR runs the quick lanes only, and
+#   marking it ready for review runs the whole suite.
+# - Stock macOS Bash compatibility runs from macos-stock-bash.yml, off the
+#   per-PR path, because hosted macOS runners can go unacquired for long
+#   enough to leave a PR's run unverdicted.
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
-
-env:
-  # Single owner of the pinned Pi/TypeScript versions used by every "Install
-  # the Pi package and TypeScript for the Pi extension tests" step below.
-  # An unpinned `npm install -g` here picks up whatever upstream publishes at
-  # run time, so a new Pi or TypeScript release can silently break the Pi
-  # extension typecheck on main with no corresponding repo change to blame.
-  # Bump both together after verifying tests/fm-pi-primary-types.test.sh
-  # passes against the new versions.
-  FM_PI_CODING_AGENT_VERSION: "1.7.0"
-  FM_TYPESCRIPT_VERSION: "7.0.2"
 
 jobs:
   lint:
@@ -75,17 +83,23 @@ jobs:
           set -eu
           bin/fm-install-actionlint.sh "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Install tasks-axi
+      # The Pi extension tests read the installed Pi package's own types and
+      # runtime, so without it they gate-skip and pass silently. The pinned
+      # tools install from the committed lockfile so a registry-side change
+      # cannot break setup or shift a transitive version between runs.
+      - name: Install pinned npm tools (Pi package, TypeScript, tasks-axi)
         run: |
           set -eu
-          npm install -g tasks-axi
-          tasks-axi --version
-      - name: Install the Pi package and TypeScript for the Pi extension tests
+          bin/fm-install-ci-npm-tools.sh "$RUNNER_TEMP/npm-tools" > "$RUNNER_TEMP/npm-tools.env"
+          prefix=$(sed -n 's/^NPM_CONFIG_PREFIX=//p' "$RUNNER_TEMP/npm-tools.env")
+          echo "NPM_CONFIG_PREFIX=$prefix" >> "$GITHUB_ENV"
+          sed -n 's/^PATH_ADD=//p' "$RUNNER_TEMP/npm-tools.env" >> "$GITHUB_PATH"
+      - name: Show pinned npm tools
         run: |
           set -eu
-          npm install -g "@earendil-works/pi-coding-agent@$FM_PI_CODING_AGENT_VERSION" "typescript@$FM_TYPESCRIPT_VERSION"
-          npm ls -g --depth 0 @earendil-works/pi-coding-agent
+          npm ls -g --depth 0
           tsc --version
+          tasks-axi --version
       - name: Run portable parallel shard 1
         run: |
           set -eu
@@ -119,10 +133,22 @@ jobs:
           set -eu
           bin/fm-install-actionlint.sh "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
-      - name: Install tasks-axi
+      # The Pi extension tests read the installed Pi package's own types and
+      # runtime, so without it they gate-skip and pass silently. The pinned
+      # tools install from the committed lockfile so a registry-side change
+      # cannot break setup or shift a transitive version between runs.
+      - name: Install pinned npm tools (Pi package, TypeScript, tasks-axi)
         run: |
           set -eu
-          npm install -g tasks-axi
+          bin/fm-install-ci-npm-tools.sh "$RUNNER_TEMP/npm-tools" > "$RUNNER_TEMP/npm-tools.env"
+          prefix=$(sed -n 's/^NPM_CONFIG_PREFIX=//p' "$RUNNER_TEMP/npm-tools.env")
+          echo "NPM_CONFIG_PREFIX=$prefix" >> "$GITHUB_ENV"
+          sed -n 's/^PATH_ADD=//p' "$RUNNER_TEMP/npm-tools.env" >> "$GITHUB_PATH"
+      - name: Show pinned npm tools
+        run: |
+          set -eu
+          npm ls -g --depth 0
+          tsc --version
           tasks-axi --version
       - name: Run portable parallel shard 2
         run: |
@@ -147,6 +173,12 @@ jobs:
   tests-portable-serial:
     name: Behavior portable serial ${{ matrix.shard }}
     runs-on: ubuntu-latest
+    needs:
+      - test-coverage
+      - invariants
+      - tests-portable-parallel-1
+      - tests-portable-parallel-2
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     # Measured whole remainder is ~64.3 min of serial CI work (150 of the
     # lane's 151 scripts timed on PR 49's green shards; the modelled 5-way
     # split balances to ~12.9 min per shard, but the prior 4-way split's
@@ -164,6 +196,19 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5]
     steps:
+      # A job skipped because a dependency failed would report as passing to a
+      # required check, so this job always starts and fails here instead.
+      - name: Require the quick lanes to pass first
+        env:
+          QUICK_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -eu
+          for result in $QUICK_RESULTS; do
+            [ "$result" = success ] || {
+              echo "::error::a quick lane did not pass ($QUICK_RESULTS); the long lanes do not run until it does"
+              exit 1
+            }
+          done
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -185,20 +230,23 @@ jobs:
             exit 1
           }
           tmux -V
-      - name: Install tasks-axi for backlog-handoff delegation
-        run: |
-          set -eu
-          npm install -g tasks-axi
-          tasks-axi --version
       # The Pi extension tests read the installed Pi package's own types and
-      # runtime, so without it they gate-skip and pass silently. It is a public
-      # npm package and needs no credential, so CI can hold the real thing.
-      - name: Install the Pi package and TypeScript for the Pi extension tests
+      # runtime, so without it they gate-skip and pass silently. The pinned
+      # tools install from the committed lockfile so a registry-side change
+      # cannot break setup or shift a transitive version between runs.
+      - name: Install pinned npm tools (Pi package, TypeScript, tasks-axi)
         run: |
           set -eu
-          npm install -g "@earendil-works/pi-coding-agent@$FM_PI_CODING_AGENT_VERSION" "typescript@$FM_TYPESCRIPT_VERSION"
-          npm ls -g --depth 0 @earendil-works/pi-coding-agent
+          bin/fm-install-ci-npm-tools.sh "$RUNNER_TEMP/npm-tools" > "$RUNNER_TEMP/npm-tools.env"
+          prefix=$(sed -n 's/^NPM_CONFIG_PREFIX=//p' "$RUNNER_TEMP/npm-tools.env")
+          echo "NPM_CONFIG_PREFIX=$prefix" >> "$GITHUB_ENV"
+          sed -n 's/^PATH_ADD=//p' "$RUNNER_TEMP/npm-tools.env" >> "$GITHUB_PATH"
+      - name: Show pinned npm tools
+        run: |
+          set -eu
+          npm ls -g --depth 0
           tsc --version
+          tasks-axi --version
       - name: Run portable serial shard ${{ matrix.shard }}
         env:
           # job-total rather than a literal, so shrinking or growing the matrix
@@ -229,12 +277,31 @@ jobs:
   tests-herdr:
     name: Behavior tests (Herdr)
     runs-on: ubuntu-latest
+    needs:
+      - test-coverage
+      - invariants
+      - tests-portable-parallel-1
+      - tests-portable-parallel-2
+    if: ${{ !cancelled() && github.event.pull_request.draft != true }}
     # Healthy runs finish around 7 minutes. This job cap is a last-resort hang
     # tripwire, not the expected end of the lane. The family-run step owns the
     # tighter bound so a wedged suite fails fast with always() cleanup and
     # timing artifacts still uploaded (docs/fm-test-portable-shards.md).
     timeout-minutes: 75
     steps:
+      # A job skipped because a dependency failed would report as passing to a
+      # required check, so this job always starts and fails here instead.
+      - name: Require the quick lanes to pass first
+        env:
+          QUICK_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -eu
+          for result in $QUICK_RESULTS; do
+            [ "$result" = success ] || {
+              echo "::error::a quick lane did not pass ($QUICK_RESULTS); the long lanes do not run until it does"
+              exit 1
+            }
+          done
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -383,68 +450,6 @@ jobs:
           name: fm-test-timing-aggregate
           path: ${{ runner.temp }}/fm-test/fm-test-timing-aggregate.json
           if-no-files-found: warn
-
-  macos-stock-bash:
-    name: Stock macOS Bash snapshot compatibility
-    runs-on: macos-latest
-    # Measured runtime on macos-latest runners is ~15 min; keep headroom above that
-    # while still acting as a hang tripwire.
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - name: Run snapshot consumers with stock Bash
-        shell: /bin/bash {0}
-        env:
-          PATH: /bin:/usr/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin
-        run: |
-          set -eu
-          case "$BASH_VERSION" in
-            3.2.57*) ;;
-            *) echo "::error::expected stock macOS Bash 3.2.57, got $BASH_VERSION"; exit 1 ;;
-          esac
-          /bin/bash --version | head -1
-          command -v jq >/dev/null || { echo "::error::jq is required"; exit 1; }
-
-          shell_inventory="$RUNNER_TEMP/fm-shell-inventory"
-          bin/fm-lint.sh --list-files > "$shell_inventory"
-          parse_fail=0
-          while IFS= read -r f; do
-            /bin/bash -n "$f" || { echo "::error::stock macOS Bash 3.2 failed to parse $f"; parse_fail=1; }
-          done < "$shell_inventory"
-          [ "$parse_fail" -eq 0 ] || { echo "::error::stock macOS Bash 3.2 parse sweep failed"; exit 1; }
-
-          snapshot_output=$(/bin/bash tests/fm-fleet-snapshot-view.test.sh)
-          printf '%s\n' "$snapshot_output"
-          snapshot_count=$(printf '%s\n' "$snapshot_output" | grep -c '^ok - ')
-          [ "$snapshot_count" -eq 18 ] || {
-            echo "::error::expected 18 snapshot/fleet-view tests, got $snapshot_count"
-            exit 1
-          }
-
-          bearings_output=$(/bin/bash tests/fm-bearings-snapshot.test.sh)
-          printf '%s\n' "$bearings_output"
-          bearings_count=$(printf '%s\n' "$bearings_output" | grep -c '^ok - ')
-          [ "$bearings_count" -eq 53 ] || {
-            echo "::error::expected 53 Bearings tests, got $bearings_count"
-            exit 1
-          }
-
-          command -v npm >/dev/null || { echo "::error::npm is required to install tasks-axi"; exit 1; }
-          npm install -g tasks-axi@0.2.5 >/dev/null
-          PATH="$(npm prefix -g)/bin:$PATH"
-          export PATH
-          command -v tasks-axi >/dev/null || { echo "::error::tasks-axi is required for the public-followup bash 3.2 register regression"; exit 1; }
-
-          # The full public-followup suite is not a stock-bash snapshot; run only
-          # the empty-lock register regression under real /bin/bash 3.2.
-          pf_output=$(FM_TEST_ONLY=test_first_register_succeeds_with_empty_lock_list_under_bash32 \
-            /bin/bash tests/fm-public-followup.test.sh)
-          printf '%s\n' "$pf_output"
-          pf_count=$(printf '%s\n' "$pf_output" | grep -c '^ok - ')
-          [ "$pf_count" -eq 1 ] || {
-            echo "::error::expected 1 public-followup bash 3.2 register regression, got $pf_count"
-            exit 1
-          }
 
   invariants:
     name: Repo invariants

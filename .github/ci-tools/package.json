@@ -1,0 +1,10 @@
+{
+  "name": "firstmate-ci-tools",
+  "private": true,
+  "description": "Pinned npm tools the CI behavior lanes install from the committed lockfile; see bin/fm-install-ci-npm-tools.sh.",
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "tasks-axi": "0.2.6",
+    "typescript": "7.0.2"
+  }
+}
