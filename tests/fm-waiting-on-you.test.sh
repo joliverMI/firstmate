@@ -128,9 +128,10 @@ jq -e '.captain_asks_schema == "fm-captain-asks.v1"' "$LOCAL/state/home-summary.
 captain "$OLD" 2026-11-25T00:00:00Z hold om-hold --title "Old summary call" --repo keel \
   --reason "Say yes to the keel" || fail "could not hold om-hold"
 publish_summary "$OLD" || fail "the old-summary secondmate could not publish its summary"
-jq 'del(.captain_asks, .captain_asks_schema, .counts.captain_asks)' "$OLD/state/home-summary.json" \
-  > "$OLD/state/home-summary.json.tmp" && mv "$OLD/state/home-summary.json.tmp" "$OLD/state/home-summary.json" \
-  || fail "could not age the old summary"
+if ! jq 'del(.captain_asks, .captain_asks_schema, .counts.captain_asks)' "$OLD/state/home-summary.json" \
+  > "$OLD/state/home-summary.json.tmp" || ! mv "$OLD/state/home-summary.json.tmp" "$OLD/state/home-summary.json"; then
+  fail "could not age the old summary"
+fi
 
 # --- registry and relayed escalations in the main home --------------------
 cat > "$MAIN/data/secondmates.md" <<EOF
