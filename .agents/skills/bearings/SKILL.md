@@ -3,8 +3,9 @@ name: bearings
 description: >-
   Generate a "pick up where I left off" fleet digest from firstmate's live fleet state.
   Use when the captain invokes /bearings or asks for a bearings report, morning brief, status report, catch-up, "where did I leave off", or "what's in the works".
-  Plain /bearings is chat-only by default, /bearings file explicitly writes the dated data/status-report-<YYYY-MM-DD>.md artifact, and /bearings lavish additionally builds and arms the interactive fleet board; live PR enrichment remains opt-in and composes with the other modes.
-  Also load this skill's board-wake handling when a procevent lavish wake's source id matches the canonical source id of the stable bearings board path.
+  Plain /bearings is chat-only by default, and /bearings file explicitly writes the dated data/status-report-<YYYY-MM-DD>.md artifact; live PR enrichment remains opt-in and composes with either mode.
+  /bearings lavish is retired for captain-facing use (the Admiral prefers published Claude Artifacts over Lavish pages); his open calls live on the fleet-wide Waiting-on-you artifact built by bin/fm-waiting-on-you.sh, not a per-invocation board.
+  Still load this skill's board-wake handling when a procevent lavish wake's source id matches the canonical source id of the stable bearings board path, so any board left open from before the retirement is handled correctly.
 user-invocable: true
 metadata:
   internal: true
@@ -15,7 +16,7 @@ metadata:
 Generate a complete current snapshot from the fleet's current state, so the captain can resume in one read after a break, a night, or a context reset.
 Plain `/bearings` returns only the concise four-section chat digest.
 Only `/bearings file` writes the dated markdown report artifact and then returns the concise four-section chat digest linked to that report.
-Only `/bearings lavish` builds the interactive fleet board beside that digest, through `bin/fm-bearings-board.sh` (its header owns every board mechanic and the fm-bearings-board.v1 payload contract).
+`/bearings lavish` is retired for captain-facing use; see "Lavish board mode (retired)" below for where his open calls live instead and for handling any board left open from before the retirement.
 A digest/build invocation is operationally read-only apart from observational remote-ledger cache refreshes, durable per-target reconcile-notify requests when the captured state needs them, plus the explicit per-mode artifacts: the dated report in file mode, and in lavish mode the board file plus the answer binding and source registration that `bin/fm-bearings-board.sh build` records through their own owners.
 During that invocation it never tears down a task, merges a PR, dispatches new work, steers a worker, answers a decision, cleans up work, or mutates backlog or task state.
 Board answers are acted on later under the normal authority rules; this skill's board-wake section explicitly owns the guarded routing at that time.
@@ -24,12 +25,12 @@ Board answers are acted on later under the normal authority rules; this skill's 
 
 - Plain `/bearings` gathers a fresh bounded snapshot and renders the four-section chat digest without creating, deleting, reading, or replacing `data/status-report-<YYYY-MM-DD>.md`.
 - `/bearings file` gathers a fresh bounded snapshot, replaces today's `data/status-report-<YYYY-MM-DD>.md` from scratch, and renders the four-section chat digest with a link or path to that report.
-- `/bearings lavish` gathers a fresh bounded snapshot, rebuilds and arms the interactive fleet board (the "Lavish board mode" section below), and renders the four-section chat digest with the board's URL inside it.
+- `/bearings lavish` is retired for captain-facing use: do not build or offer the board for the captain. If invoked, gather the fresh bounded snapshot and render the plain four-section chat digest, and tell the captain his open calls live on the Waiting-on-you artifact (`bin/fm-waiting-on-you.sh`) instead.
 - Treat `file` and `lavish` only as explicit invocation options in the slash command.
 - Do not treat natural-language requests such as "write a report", "save this", "persist it", "make a file", or "make a board" as file or lavish mode unless the invocation explicitly includes the standalone option.
 - When the captain asks to include PRs, pass the snapshot command's live-PR opt-in.
 - `/bearings include PRs` remains chat-only and makes the live-PR opt-in.
-- `/bearings file include PRs` and `/bearings lavish include PRs` compose the same way.
+- `/bearings file include PRs` composes the same way.
 
 ## What it does
 
@@ -83,11 +84,15 @@ Board answers are acted on later under the normal authority rules; this skill's 
    - **Underway** - each live direct report making progress, with its current state, and the plans or main pickup pointers worth reopening (`data/<id>/report.md` files, `.lavish/*.html` boards).
    - **Charted Next** - queued or gated work, including deferred or aged captain-hold safety gates and any main-inventory integrity warning, with each item's blocker, date, age, or integrity reason.
    After writing the file, return the concise four-section chat digest and include the report path or link without adding a fifth section.
-   For a richer review surface, offer `/bearings lavish` when the report has enough structure to deserve one, but only after the required digest is ready.
+   Do not offer `/bearings lavish`; his open calls already surface on the Waiting-on-you artifact (`bin/fm-waiting-on-you.sh`).
 
-## Lavish board mode
+## Lavish board mode (retired)
 
-`/bearings lavish` adds one deliverable beside the unchanged chat digest: the interactive fleet board, a myfirstmate-styled Lavish page where the captain answers Captain's Call items directly instead of replying in chat.
+`/bearings lavish` is retired for captain-facing use: the Admiral prefers published Claude Artifacts over Lavish pages, and his open calls now live on the fleet-wide Waiting-on-you artifact (`bin/fm-waiting-on-you.sh`), not a per-invocation board (`AGENTS.md` section 9).
+Do not build or offer the board for the captain going forward.
+The mechanics below remain only to handle a board left open from before the retirement, through the board-wake handling it still needs.
+
+`/bearings lavish` used to add one deliverable beside the unchanged chat digest: the interactive fleet board, a myfirstmate-styled Lavish page where the captain answers Captain's Call items directly instead of replying in chat.
 `bin/fm-bearings-board.sh` owns every board mechanic - the stable board path, fm-bearings-board.v1 payload validation, template injection, live Lavish session verification and ended-session reopening, the any-origin answer binding, and listener registration - so the per-invocation work is composing the payload and running its `build`.
 
 Compose the payload from the same snapshot with the same ranking judgment as the chat digest, plus these board rules:
