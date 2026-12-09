@@ -873,6 +873,91 @@ EOF
   pass "captain holds become visible only after their hold-set timestamp is durable"
 }
 
+# The hold header carries an explicit tier, squadron, and page beside the
+# hold-set stamp. They round-trip through the snapshot, survive a retry that
+# does not restate them, change when restated, leave with the stamp when the
+# call is answered, and reset when released work is re-held. A hold with no
+# header - every hold placed before tiers existed - reads as tier "needed".
+snapshot_hold_fields() {  # <home> <task-id>
+  PATH="$1/fakebin:$PATH" FM_HOME="$1" FM_STATE_OVERRIDE="$1/state" \
+    FM_DATA_OVERRIDE="$1/data" FM_CONFIG_OVERRIDE="$1/config" \
+    FM_PROJECTS_OVERRIDE="$1/projects" FM_SNAPSHOT_NOW=2026-07-14T12:00:00Z \
+    "$ROOT/bin/fm-fleet-snapshot.sh" --json \
+    | jq -r --arg id "$2" '.backlog.records[] | select(.id == $id)
+        | "\(.hold_tier // "-") \(.hold_tier_source // "-") \(.hold_squadron // "-") \(.hold_page // "-") \(.hold_set // "-")"'
+}
+
+test_hold_tier_squadron_page_round_trip() {
+  local home show fields
+  home=$(make_home hold-tier)
+  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-01T12:00:00Z run_captain "$home" \
+    hold sample-tier-call --title "Pick the sample colour" --repo sample \
+    --reason "pick red or blue" --tier urgent --squadron sample-lead \
+    --page https://claude.ai/artifact/sample >/dev/null 2>&1 \
+    || fail "could not hold with a tier, squadron, and page"
+  show=$(tasks_in "$home" show sample-tier-call --full)
+  assert_contains "$show" 'Captain hold set: 2026-07-01T12:00:00Z\nCaptain hold tier: urgent\nCaptain hold squadron: sample-lead\nCaptain hold page: https://claude.ai/artifact/sample' \
+    "the hold header did not record the tier, squadron, and page beneath the stamp"
+  fields=$(snapshot_hold_fields "$home" sample-tier-call)
+  [ "$fields" = "urgent recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
+    || fail "the snapshot did not read the hold header back: $fields"
+
+  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-10T12:00:00Z run_captain "$home" \
+    hold sample-tier-call --reason "pick red or blue now" >/dev/null 2>&1 \
+    || fail "a retry without attributes failed"
+  fields=$(snapshot_hold_fields "$home" sample-tier-call)
+  [ "$fields" = "urgent recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
+    || fail "a retry that did not restate the attributes changed them: $fields"
+  FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" \
+    hold sample-tier-call --reason "pick red or blue now" --tier closeout >/dev/null 2>&1 \
+    || fail "a retry with a new tier failed"
+  fields=$(snapshot_hold_fields "$home" sample-tier-call)
+  [ "$fields" = "closeout recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
+    || fail "restating the tier did not change only the tier: $fields"
+
+  if FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" hold sample-tier-call \
+    --reason "pick red or blue now" --tier soon >/dev/null 2> "$home/bad-tier.err"; then
+    fail "an unknown tier was accepted"
+  fi
+  assert_grep "closeout, needed, or urgent" "$home/bad-tier.err" "the bad tier refusal did not name the tiers"
+  if FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" hold sample-tier-call \
+    --reason "pick red or blue now" --page 'javascript:alert(1)' >/dev/null 2>&1; then
+    fail "a non-web page link was accepted"
+  fi
+  fields=$(snapshot_hold_fields "$home" sample-tier-call)
+  [ "$fields" = "closeout recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
+    || fail "a refused hold changed the header: $fields"
+  pass "a hold records, keeps, and changes its tier, squadron, and page"
+
+  printf 'Red.\n' > "$home/tier-answer.txt"
+  FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" answer sample-tier-call \
+    --decision-file "$home/tier-answer.txt" --release >/dev/null 2>&1 \
+    || fail "could not release the tiered call"
+  show=$(tasks_in "$home" show sample-tier-call --full)
+  assert_not_contains "$show" "Captain hold tier:" "the tier outlived the answered hold"
+  assert_not_contains "$show" "Captain hold page:" "the page outlived the answered hold"
+  assert_contains "$show" "Resolution mode: released" "the release was not recorded"
+  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-12T12:00:00Z run_captain "$home" \
+    hold sample-tier-call --reason "a new call on the same work" >/dev/null 2>&1 \
+    || fail "could not re-hold the released work"
+  fields=$(snapshot_hold_fields "$home" sample-tier-call)
+  [ "$fields" = "needed default - - 2026-07-12T12:00:00Z" ] \
+    || fail "re-holding released work kept the old header: $fields"
+  pass "answering removes the header and re-holding released work starts fresh"
+
+  tasks_in "$home" add sample-legacy-call "A hold from before tiers" --repo sample \
+    --body "Captain hold set: 2026-06-01T00:00:00Z
+
+Captain hold tier: urgent is ordinary prose here, below the header." >/dev/null \
+    || fail "could not create the legacy call"
+  tasks_in "$home" hold sample-legacy-call --reason "legacy captain call" --kind captain >/dev/null \
+    || fail "could not hold the legacy call"
+  fields=$(snapshot_hold_fields "$home" sample-legacy-call)
+  [ "$fields" = "needed default - - 2026-06-01T00:00:00Z" ] \
+    || fail "a hold with no header did not read as needed, or prose was read as a tier: $fields"
+  pass "a hold with no tier reads as needed and prose below the header is never a tier"
+}
+
 test_interrupted_answer_preserves_hold_age() {
   local home snap show
   home=$(make_home interrupted-answer-age)
@@ -2633,6 +2718,7 @@ test_completion_gate_attests_and_transfers
 test_answer_records_and_closes
 test_release_frees_held_work
 test_hold_stamp_precedes_hold_visibility
+test_hold_tier_squadron_page_round_trip
 test_interrupted_answer_preserves_hold_age
 test_deferral_leaves_captains_call_until_due
 test_out_of_band_close_is_recordable
