@@ -141,8 +141,9 @@ $1
 EOF
 }
 
-run_settle_spawn() {
+run_settle_spawn() {  # <id> [extra spawn args...]
   local id=$1
+  shift
   FM_ROOT_OVERRIDE='' FM_HOME="$HOME_DIR" \
     FM_STATE_OVERRIDE="$HOME_DIR/state" FM_DATA_OVERRIDE="$HOME_DIR/data" \
     FM_PROJECTS_OVERRIDE="$HOME_DIR/projects" FM_CONFIG_OVERRIDE="$HOME_DIR/config" \
@@ -150,7 +151,7 @@ run_settle_spawn() {
     FM_FAKE_PANE_PATH="$WT_DIR" FM_FAKE_PANE_STALE="$STALE_DIR" \
     FM_FAKE_PANE_STALE_READS="$STALE_READS" FM_FAKE_PANE_COUNTFILE="$COUNTFILE" \
     PATH="$FAKEBIN_DIR:$PATH" \
-    "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off 2>&1
+    "$SPAWN" "$id" "$PROJ_DIR" --mode no-mistakes --yolo off "$@" 2>&1
 }
 
 # A single stale first read (the exact incident) must not be accepted: the
@@ -260,7 +261,25 @@ test_primary_checkout_that_never_settles_fails_at_the_deadline() {
   pass "a pane stuck on the primary checkout fails loudly at the deadline"
 }
 
+# The Fleet Dashboard is retired: --card is still accepted so an older caller
+# keeps working, prints a deprecation note, and records no board card.
+test_deprecated_card_flag_is_accepted_and_ignored() {
+  local rec id out status
+  id=settle-card-deprecated-z5
+  rec=$(make_settle_case settle-card "$id" 0)
+  read_settle_record "$rec"
+
+  out=$(run_settle_spawn "$id" --card 42)
+  status=$?
+  expect_code 0 "$status" "spawn with the deprecated --card flag should succeed"$'\n'"$out"
+  assert_contains "$out" "spawned $id" "spawn did not report success"
+  assert_contains "$out" "--card is deprecated and ignored" "--card did not print its deprecation note"
+  assert_no_grep "dashboard_card=" "$HOME_DIR/state/$id.meta" "spawn still recorded a board card"
+  pass "deprecated --card is accepted, ignored, and records no board card"
+}
+
 test_single_stale_first_read_is_not_accepted
+test_deprecated_card_flag_is_accepted_and_ignored
 test_already_settled_pane_costs_one_confirm_read
 test_transient_primary_checkout_is_not_accepted
 test_primary_checkout_that_never_settles_fails_at_the_deadline

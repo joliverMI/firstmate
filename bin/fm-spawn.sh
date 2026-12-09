@@ -29,20 +29,10 @@
 #   loud one-line deviation notice is printed and the spawn continues.
 #   no-mistakes-prod-only is a registry policy rather than a task mode and is
 #   refused as a flag value.
-#   --card <card-id> names the Admiral's Fleet Dashboard card (bin/fm-dashboard.sh)
-#   this task serves, when one exists; most tasks have none, and omitting the flag
-#   is the normal case. When given, this script writes dashboard_card=<card-id> to
-#   state/<id>.meta (the durable identity link fm-teardown.sh later consumes) and
-#   best-effort links the card's ref to "<home>:<task-id>" and its agent to the
-#   task id, advancing a not_started card to working - all through
-#   bin/fm-dashboard.sh, never a second store. A card id that does not resolve, or
-#   an unreachable dashboard, never fails the spawn; it is reported loudly on
-#   stderr and, when the dashboard answers at all, recorded through
-#   `fm-dashboard.sh audit-log --fleet` so a failed link is visible to the fleet
-#   auditor rather than silently dropped (docs/dashboard.md "The mechanical card
-#   link"). Refused on --secondmate (cards are backlog work items, never a
-#   persistent secondmate) and on --relaunch (the card, like every other identity
-#   axis, is preserved from the existing task's own state/<id>.meta).
+#   --card <card-id> is deprecated and ignored: the Admiral's Fleet Dashboard is
+#   retired (docs/dashboard.md), so a spawn never links or advances a board card.
+#   The flag is still accepted, with a one-line deprecation note on stderr, so an
+#   older caller does not break.
 #   Ship/scout launches always supply fm-dod-lib.sh's current worker role scope
 #   using the same private launch-brief overlay. This never rewrites a project's
 #   instruction files or a secondmate's charter.
@@ -464,8 +454,6 @@ fm_backlog_directory_present "$STATE" "state directory" || {
 . "$SCRIPT_DIR/fm-trace-context-lib.sh"
 # shellcheck source=bin/fm-remote-readiness-lib.sh
 . "$SCRIPT_DIR/fm-remote-readiness-lib.sh"
-# shellcheck source=bin/fm-dashboard-link-lib.sh
-. "$SCRIPT_DIR/fm-dashboard-link-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
 fm_refuse_if_gate_agent
@@ -481,7 +469,6 @@ BACKEND_ARG=
 MODE=
 YOLO=
 TRACEPARENT_ARG=
-CARD_ARG=
 COMPACT_WINDOW=
 REMOTECONTROL_ARG=
 HARNESS_SET=0
@@ -510,7 +497,7 @@ for a in "$@"; do
       mode) MODE=$a; MODE_SET=1 ;;
       yolo) YOLO=$a; YOLO_SET=1 ;;
       traceparent) TRACEPARENT_ARG=$a; TRACEPARENT_SET=1 ;;
-      card) CARD_ARG=$a; CARD_SET=1 ;;
+      card) CARD_SET=1 ;;
       compactwindow) COMPACT_WINDOW=$a; COMPACT_WINDOW_SET=1 ;;
       remotecontrol) REMOTECONTROL_ARG=$a; REMOTECONTROL_SET=1 ;;
       *) echo "error: internal parser state for --$want_value" >&2; exit 1 ;;
@@ -537,7 +524,7 @@ for a in "$@"; do
     --traceparent) want_value=traceparent ;;
     --traceparent=*) TRACEPARENT_ARG=${a#--traceparent=}; TRACEPARENT_SET=1 ;;
     --card) want_value=card ;;
-    --card=*) CARD_ARG=${a#--card=}; CARD_SET=1 ;;
+    --card=*) CARD_SET=1 ;;
     --compact-window) want_value=compactwindow ;;
     --compact-window=*) COMPACT_WINDOW=${a#--compact-window=}; COMPACT_WINDOW_SET=1 ;;
     --remote-control) want_value=remotecontrol ;;
@@ -553,8 +540,7 @@ done
 [ "$MODE_SET" -eq 0 ] || [ -n "$MODE" ] || { echo "error: --mode requires a non-empty value" >&2; exit 1; }
 [ "$YOLO_SET" -eq 0 ] || [ -n "$YOLO" ] || { echo "error: --yolo requires a non-empty value" >&2; exit 1; }
 [ "$TRACEPARENT_SET" -eq 0 ] || [ -n "$TRACEPARENT_ARG" ] || { echo "error: --traceparent requires a non-empty value" >&2; exit 1; }
-[ "$CARD_SET" -eq 0 ] || [ -n "$CARD_ARG" ] || { echo "error: --card requires a non-empty value" >&2; exit 1; }
-[ "$CARD_SET" -eq 0 ] || [ "$KIND" != secondmate ] || { echo "error: --card applies only to ship and scout spawns; a secondmate is recorded in the secondmate registry, never as a dashboard card" >&2; exit 1; }
+[ "$CARD_SET" -eq 0 ] || echo "warning: --card is deprecated and ignored; the Fleet Dashboard is retired" >&2
 [ "$COMPACT_WINDOW_SET" -eq 0 ] || [ -n "$COMPACT_WINDOW" ] || { echo "error: --compact-window requires a non-empty value" >&2; exit 1; }
 [ "$REMOTECONTROL_SET" -eq 0 ] || [ -n "$REMOTECONTROL_ARG" ] || { echo "error: --remote-control requires a non-empty value" >&2; exit 1; }
 case "$COMPACT_WINDOW" in
@@ -597,7 +583,6 @@ if [ "$RELAUNCH" -eq 1 ]; then
   [ "$KIND_SET" -eq 0 ] || { echo "error: --relaunch reuses the task's recorded kind; --scout/--secondmate cannot override it" >&2; exit 1; }
   [ "$MODE_SET" -eq 0 ] || { echo "error: --relaunch reuses the task's recorded delivery mode; --mode cannot override it" >&2; exit 1; }
   [ "$YOLO_SET" -eq 0 ] || { echo "error: --relaunch reuses the task's recorded yolo posture; --yolo cannot override it" >&2; exit 1; }
-  [ "$CARD_SET" -eq 0 ] || { echo "error: --relaunch reuses the task's recorded dashboard card; --card cannot override it" >&2; exit 1; }
 else
   # Delivery contract (AGENTS.md section 7). A ship task's mode and yolo are
   # firstmate's per-task decision, so they are required and closed-set validated
@@ -3914,7 +3899,6 @@ preserve_relaunch_meta() {
     echo "home=$PROJ_ABS"
     echo "projects=$SECONDMATE_PROJECTS"
   fi
-  [ "$CARD_SET" -eq 0 ] || echo "dashboard_card=$CARD_ARG"
   if [ "$RELAUNCH" -eq 1 ]; then
     preserve_relaunch_meta
   fi
@@ -4298,30 +4282,6 @@ if [ -n "$SPAWN_DEFERRED_SIGNAL" ]; then
 fi
 fm_lock_release "$SPAWN_META_LOCK"
 SPAWN_META_LOCK_HELD=0
-
-# Best-effort mechanical link to the Admiral's Fleet Dashboard (docs/dashboard.md
-# "The mechanical card link"): only when --card named a card, so the very common
-# no-card spawn never touches the dashboard at all. Every dashboard call is
-# guarded so a bad card id or an unreachable dashboard can only warn - the worker
-# above is already live, and this script must never fail (or make its caller
-# think it failed) purely because the board could not be updated. A failure still
-# gets a fleet-visible record: audit-log --fleet feeds the same discrepancy log
-# the fleet auditor already reads, so a silently-dropped link is never silent.
-spawn_dashboard_link() {
-  [ "$CARD_SET" -eq 1 ] || return 0
-  local dash home_name ref
-  dash="$SCRIPT_DIR/fm-dashboard.sh"
-  home_name=$(basename "$FM_HOME")
-  ref="$home_name:$ID"
-
-  fm_dashboard_link_and_advance "$dash" "$CARD_ARG" "$ref" "$ID" "$ID" "$FM_DASHBOARD_LINK_SELF_READ"
-
-  if [ "$FM_DASHBOARD_LINK_FAILED" -eq 1 ]; then
-    "$dash" audit-log --fleet "dashboard link failed for task $ID -> card $CARD_ARG at spawn; ref/agent/status may be stale" --kind error >/dev/null 2>&1 || true
-  fi
-  return 0
-}
-spawn_dashboard_link
 
 SPAWN_DELIVERY=
 [ -z "$MODE" ] || SPAWN_DELIVERY=" mode=$MODE yolo=$YOLO"

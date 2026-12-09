@@ -2,7 +2,7 @@
 name: captain-hold-lifecycle
 description: >-
   Agent-only policy for completing investigations and visual reviews without losing unresolved captain calls, and for closing what the captain owns with his actual words.
-  Load before treating an investigation, scout report, structured review, or Lavish review as complete, before ending a visual review that exposed a captain decision, when recording or routing the captain's answer, and on any RECORD DIVERGENCE line the wake drain prints.
+  Load before treating an investigation, scout report, structured review, or visual review as complete, before ending a visual review that exposed a captain decision, when recording or routing the captain's answer, and on any RECORD DIVERGENCE line the wake drain prints.
 user-invocable: false
 metadata:
   internal: true
@@ -18,10 +18,9 @@ The agent performs the semantic inventory because scripts must not infer captain
 
 Every unresolved question that belongs to the captain and is discovered while producing, reading, presenting, or ending an investigation or visual review must be carried by a captain-held task in the authoritative backlog of the home that owns the originating work before that work or review may be treated as complete.
 Prefer holding the work item the question gates over minting a new row; create a new task only when no work item exists to hold.
-Put the question and its options in the hold reason, and keep one held task per genuine gate: a multi-question review is one held task pointing at its report, not a row per question. Represent that task with exactly one board card that consolidates its questions and options; never fan one task id into duplicate same-key cards.
-Register or re-hold through `bin/fm-captain-hold.sh hold`, which is idempotent per task id and mechanically creates or reuses that one board card itself - a mate cannot park a question for the captain without one, and `--help` owns the exact flags (`--card-plan`, `--card-captain`, a board the home cannot reach deferring to `resume-pending-cards` rather than losing the question).
-A board approval or note on that card (`check: dashboard-approval <card-id>` / `check: dashboard-note <card-id>`) is the captain's own recorded word; resolve the card id back to its task with `bin/fm-captain-hold.sh card-task <card-id>` and close through `answer` exactly as any other channel does - never fabricate the release or close choice from the card alone.
-Closing that same hold - through `answer`, the keyed-answer intake, `--release`, or `reconcile close` - also advances the card itself, best-effort, so it never keeps asking after the captain already answered it; `docs/captain-hold-lifecycle.md` "Answering advances the card" owns that mechanism and is not restated here.
+Put the question and its options in the hold reason, and keep one held task per genuine gate: a multi-question review is one held task pointing at its report, not a row per question.
+Register or re-hold through `bin/fm-captain-hold.sh hold`, which is idempotent per task id; give it a `--tier` (`closeout` for feedback that lets finished work close, `needed` when work cannot continue or the project cannot finish without him, `urgent` when substantial work is waiting behind it) and, when the ask has a page, `--link` to its published Claude Artifact, so the fleet-wide Waiting-on-you page ranks it and opens it; `--help` owns the exact flags.
+The Fleet Dashboard is retired, so no hold carries a board card; a leftover board wake is handled by the `fleet-dashboard` redirect.
 A hold awaiting a named deliverable may carry `--await-path <path>` so it re-surfaces on its own once that path exists, instead of sitting idle for weeks; `answer` retires the watch when it closes the hold.
 After inventorying the whole report and review surface, run `bin/fm-captain-hold.sh complete` with every captain-held task id, or with `--none` only when the reviewed surface leaves nothing waiting on the captain.
 A completed investigation and an ended visual review use this same owner and completion command; a visual tool, including Lavish, never owns a parallel completion policy.
@@ -32,7 +31,7 @@ Only `answer` with the captain's words or an evidence-backed `reconcile close` m
 
 Never close anything the captain owns without recording what he actually said: `bin/fm-captain-hold.sh answer` writes his exact words into the task and closes it in the same act, with `--release` when the answer frees a captain-gated work item to proceed instead of completing a question.
 When the answer changes what a task must build, follow `AGENTS.md` section 7's Validate contract to preserve the captain's words in the brief and steer the worker.
-When the captain says "later", that is an answer too: re-hold with `bin/fm-captain-hold.sh hold <id> --reason "<reason>" --until <date>` so the item leaves the live Captain's Call and resurfaces on its date, instead of leaving a live-looking card or fabricating a closure.
+When the captain says "later", that is an answer too: re-hold with `bin/fm-captain-hold.sh hold <id> --reason "<reason>" --until <date>` so the item leaves the live Captain's Call and resurfaces on its date, instead of leaving a live-looking ask or fabricating a closure.
 "A keyed answer closes its matching captain-held task" is one capability with one owner, `bin/fm-captain-hold.sh answers`, and every channel that carries a captain answer feeds it the same task id and answer; a channel never maps keys to tasks, records a decision, or closes anything itself.
 Chat already feeds it through `bin/fm-send.sh --resolve-key`, and a captured-answer source feeds it once bound with `bin/fm-captain-hold.sh bind <source-id>`; bind before arming the source, and key each structured question by the held task's id.
 An unbound source and a key that names no captain-held task both simply feed nothing: the answer is still captured and firstmate is still woken, and closing falls back to the direct command above.

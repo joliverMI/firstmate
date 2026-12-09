@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # fm-dashboard.sh - the ONLY way an agent touches the Admiral's Fleet Dashboard.
 #
+# RETIRED (docs/dashboard.md): no fleet path calls this any more. It remains
+# only so an operator can `stop` or `uninstall-boot` a board still running on a
+# host; open asks now reach the Admiral through captain holds listed on the
+# Waiting-on-you page (bin/fm-waiting-on-you.sh).
+#
 # The dashboard is a purpose-built task board, not a mirror of any backlog:
 # it owns its own persistent records (bin/fleet-dashboard/server/store.py),
 # and every card exists only because something explicitly put it there
@@ -40,9 +45,8 @@
 #       being asked of him for `needs-action`. For every other status it
 #       is not stored on the card at all, only as that transition's
 #       status-history note - not ignored, and load-bearing:
-#       bin/fm-dashboard-link-lib.sh's advance-on-landing passes a held
-#       reason back this way so the status change does not destroy it (see
-#       docs/dashboard.md "The mechanical card link").
+#       the board-era advance-on-landing passed a held reason back this
+#       way so the status change did not destroy it.
 #       needs-action REQUIRES --reason: the server refuses the status
 #       change with no reason, and refuses a reason it can mechanically
 #       tell is only a progress report rather than an ask (see
@@ -152,10 +156,9 @@
 # exactly as it always did on a home with no unit installed, or when the
 # installed unit names a different FM_HOME.
 #
-# The audit-tick/audit-claim/audit-release/audit-status quartet is the fleet
-# auditor's own timer plumbing (bin/fm-fleet-audit-tick.sh and
-# bin/fm-fleet-audit-sweep.sh are the actual timer and sweep executor); an
-# agent doing ordinary dashboard work never needs them directly.
+# The audit-tick/audit-claim/audit-release/audit-status quartet was the fleet
+# auditor's board-era timer plumbing; the auditor's sweep now reads captain
+# holds instead, so nothing in the fleet calls these any more.
 #
 # statuses: needs-action needs-review not-started working paused waiting
 #           testing review complete

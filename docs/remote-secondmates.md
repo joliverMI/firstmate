@@ -217,9 +217,6 @@ For a remote route, `tasks-axi mv` first moves the dependency-closed set atomica
 The outbox is then copied to the remote handoff scratch directory and `fm-backlog-receive.sh` atomically ingests every destination-absent key under the remote backlog's own lock.
 Confirmed receipt removes the outbox.
 An existing outbox is the complete retry record for the item move itself, and `--resume-pending` safely re-delivers it.
-A `--card <card-id>` dashboard link keeps its own pending record and is resumed by the same flag on either route; [`dashboard.md`](dashboard.md) "The mechanical card link" owns that mechanism.
-Bootstrap runs that resume whenever either a pending outbox or a pending card record exists, and emits a `SECONDMATE_HANDOFF:` line for each kind that remains afterwards - `pending delivery:` for an outbox, `pending card link(s):` for an unfinished card link.
-The two are independent, so a purely local secondmate that never has an outbox is still reported for a card link the board would not answer for.
 After receipt, the helper sends a marked routed-work instruction through the recorded remote endpoint and removes the outbox only after that wake is confirmed.
 A failed wake leaves the remote backlog intact and the outbox available for `--resume-pending`; an unresolved send is reported without a blind resend.
 Bootstrap retries pending outboxes and emits `SECONDMATE_HANDOFF:` only when one remains.

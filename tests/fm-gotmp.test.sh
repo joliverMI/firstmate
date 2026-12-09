@@ -84,10 +84,6 @@ SH
   ln -s "$ROOT/bin/fm-x-lib.sh" "$fake/bin/fm-x-lib.sh"
   ln -s "$ROOT/bin/fm-secondmate-registry-lib.sh" "$fake/bin/fm-secondmate-registry-lib.sh"
   ln -s "$ROOT/bin/fm-secondmate-parent-lib.sh" "$fake/bin/fm-secondmate-parent-lib.sh"
-  # fm-dashboard-link-lib.sh: teardown sources it for the shared dashboard
-  # card-link helpers. Inert in this fixture (no dashboard_card= in meta), but a
-  # real sibling teardown now requires at source time.
-  ln -s "$ROOT/bin/fm-dashboard-link-lib.sh" "$fake/bin/fm-dashboard-link-lib.sh"
   # Receiver-wake retirement sources the pending-reply library, which in turn
   # requires the marker helper even for this ordinary-task teardown fixture.
   ln -s "$ROOT/bin/fm-pending-reply-lib.sh" "$fake/bin/fm-pending-reply-lib.sh"
@@ -188,10 +184,6 @@ SH
   ln -s "$ROOT/bin/fm-x-lib.sh" "$fake/bin/fm-x-lib.sh"
   ln -s "$ROOT/bin/fm-secondmate-registry-lib.sh" "$fake/bin/fm-secondmate-registry-lib.sh"
   ln -s "$ROOT/bin/fm-secondmate-parent-lib.sh" "$fake/bin/fm-secondmate-parent-lib.sh"
-  # fm-dashboard-link-lib.sh: teardown sources it for the shared dashboard
-  # card-link helpers. Inert in this fixture (no dashboard_card= in meta), but a
-  # real sibling teardown now requires at source time.
-  ln -s "$ROOT/bin/fm-dashboard-link-lib.sh" "$fake/bin/fm-dashboard-link-lib.sh"
   ln -s "$ROOT/bin/fm-pending-reply-lib.sh" "$fake/bin/fm-pending-reply-lib.sh"
   ln -s "$ROOT/bin/fm-marker-lib.sh" "$fake/bin/fm-marker-lib.sh"
   ln -s "$ROOT/bin/fm-operational-input.sh" "$fake/bin/fm-operational-input.sh"

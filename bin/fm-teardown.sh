@@ -142,18 +142,9 @@
 #   the record still reads as a legacy record, so the endpoint gate runs again
 #   and the retry still needs --legacy-record.
 #
-# Admiral's Fleet Dashboard card link (docs/dashboard.md "The mechanical card
-# link"): when the task's state/<id>.meta carries dashboard_card=<card-id> (written
-# by fm-spawn.sh --card at dispatch), a ship task whose landed-work checks actually
-# ran - not --force, which can discard rather than land - advances that card to
-# review once cleanup succeeds, unless it is already complete (an Admiral approval
-# is never downgraded back to review). Scout and secondmate teardowns never touch
-# the card: a scout's worktree is scratch by design and a secondmate is not a
-# backlog item. No card recorded is the normal case and this step is then a no-op.
-# Every dashboard call is guarded exactly like fm-spawn.sh's own link: a missing
-# card, an unreachable dashboard, or any other failure only warns on stderr and
-# best-effort records `fm-dashboard.sh audit-log --fleet` - it never turns an
-# already-complete teardown into a failure.
+# The Fleet Dashboard is retired (docs/dashboard.md): teardown never advances a
+# board card, and a dashboard_card= line an older spawn left in
+# state/<id>.meta is ignored.
 #
 # Transient / stale worktree git lock recovery (teardown-lock-race): a crew process
 # killed mid-git-operation can leave a .git/worktrees/<wt>/index.lock (or, for a
@@ -276,8 +267,6 @@ SUB_HOME_PARENT_MARKER=".fm-secondmate-parent"
 . "$SCRIPT_DIR/fm-pending-reply-lib.sh"
 # shellcheck source=bin/fm-nm-run-lib.sh
 . "$SCRIPT_DIR/fm-nm-run-lib.sh"
-# shellcheck source=bin/fm-dashboard-link-lib.sh
-. "$SCRIPT_DIR/fm-dashboard-link-lib.sh"
 if [ "$#" -lt 1 ] || ! fm_task_id_path_safe "$1"; then
   echo "error: invalid teardown request" >&2
   exit 2
@@ -942,7 +931,6 @@ if [ -z "$BUSY_GEN" ]; then
 fi
 ORCA_WORKTREE_ID=$(fm_meta_get "$META" orca_worktree_id)
 ORCA_PATH_MATCH_VERIFIED=0
-DASHBOARD_CARD=$(fm_meta_get "$META" dashboard_card)
 CLEANUP_RECOVERY=$TEARDOWN_CLEANUP_RECOVERY
 
 KIND=$TEARDOWN_META_KIND
@@ -1475,25 +1463,6 @@ backlog_refresh_reminder() {
   else
     printf '%s\n' "Backlog: $ID just finished ($BACKLOG_SKIP_REASON). Update $backlog_display - move $ID to Done, keep Done to the 10 most recent, then re-scan Queued and dispatch only work whose blockers are gone and date is due."
   fi
-}
-
-# Consumes the identity fm-spawn.sh --card established at dispatch
-# (state/<id>.meta's dashboard_card=), advancing that Admiral's Fleet Dashboard
-# card to review now that cleanup has actually succeeded. See docs/dashboard.md
-# "The mechanical card link" for the full design, and
-# fm-dashboard-link-lib.sh's fm_dashboard_advance_after_landing for the shared
-# implementation this function only wraps. No card recorded, a scout or
-# secondmate teardown, or a --force teardown (which can discard rather than
-# land) are all silent no-ops - none of those is an error.
-dashboard_advance_card() {
-  [ -n "$DASHBOARD_CARD" ] || return 0
-  case "$KIND" in scout | secondmate) return 0 ;; esac
-  [ "$FORCE" != "--force" ] || return 0
-  local dash
-  dash="$FM_ROOT/bin/fm-dashboard.sh"
-  fm_dashboard_advance_after_landing "$dash" "$DASHBOARD_CARD" "$ID" review \
-    "dashboard card advance failed for task $ID -> card $DASHBOARD_CARD at teardown; status may be stale"
-  return 0
 }
 
 path_is_ancestor_of() {
@@ -3492,5 +3461,4 @@ if [ "$TEARDOWN_LEGACY_ACCEPTED" = 1 ]; then
 else
   echo "teardown $ID complete (window $T, worktree $WT)"
 fi
-dashboard_advance_card
 backlog_refresh_reminder

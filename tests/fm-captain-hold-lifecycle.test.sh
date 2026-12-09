@@ -738,6 +738,106 @@ test_answer_records_and_closes() {
 
 # --release lifts the hold instead of closing, preserving the work item's own
 # body under the record; a re-held task later accepts a new answer.
+# The Fleet Dashboard is retired. A hold, answer, and release run from a copy of
+# bin/ whose fm-dashboard.sh only records that it was called, so any board
+# contact would show; the board-era flags are accepted with a deprecation note,
+# --link records the page the Waiting-on-you list opens, and the retired
+# card subcommands stay harmless.
+test_holds_never_touch_the_retired_board() {
+  local home fmbin show err
+  home=$(make_home retired-board)
+  fmbin="$home/fmbin"
+  cp -R "$ROOT/bin" "$fmbin" || fail "could not copy bin for the board recorder"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/board-calls.log"\n' "$home" > "$fmbin/fm-dashboard.sh"
+  chmod +x "$fmbin/fm-dashboard.sh"
+  run_copy() {
+    PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+      FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+      FM_CONFIG_OVERRIDE="$home/config" "$fmbin/fm-captain-hold.sh" "$@"
+  }
+  err=$(run_copy hold sample-board-call --title "Approve the sample plan" --repo sample \
+    --reason "approve the plan" --card-plan "the old plan text" --card-captain someone \
+    --tier needed --link https://claude.ai/artifact/plan 2>&1 >/dev/null) \
+    || fail "a hold with the deprecated card flags failed: $err"
+  assert_contains "$err" "--card-plan is deprecated and ignored" "--card-plan did not print its deprecation note"
+  assert_contains "$err" "--card-captain is deprecated and ignored" "--card-captain did not print its deprecation note"
+  show=$(tasks_in "$home" show sample-board-call --full)
+  assert_contains "$show" "Captain hold tier: needed" "the hold did not record its tier"
+  assert_contains "$show" "Captain hold page: https://claude.ai/artifact/plan" "--link did not record the hold's page"
+  if run_copy hold sample-board-call --reason "approve the plan" --link 'javascript:alert(1)' >/dev/null 2>&1; then
+    fail "--link accepted a non-web link"
+  fi
+  printf 'Approved.\n' > "$home/board-answer.txt"
+  run_copy answer sample-board-call --decision-file "$home/board-answer.txt" --release >/dev/null 2>&1 \
+    || fail "could not release the call"
+  run_copy hold sample-board-call --reason "a second call" >/dev/null 2>&1 || fail "could not re-hold the call"
+  printf 'Close it out.\n' > "$home/board-answer-2.txt"
+  err=$(run_copy answer sample-board-call --decision-file "$home/board-answer-2.txt" 2>&1 >/dev/null) \
+    || fail "could not answer the call: $err"
+  if run_copy card-task 7 >/dev/null 2>&1; then
+    fail "the retired card-task lookup still resolved a card"
+  fi
+  run_copy resume-pending-cards >/dev/null 2>&1 || fail "the retired resume-pending-cards failed"
+  assert_absent "$home/board-calls.log" "a hold, answer, or release still called the dashboard"
+  [ -z "$(find "$home/state" -name '*.hold-card*' -print -quit)" ] \
+    || fail "a hold still staged a board-card record"
+  pass "holds, answers, and releases never touch the retired board"
+}
+
+test_await_path_arms_and_answer_retires_the_deliverable_watch() {
+  local home await_file watch_marker source
+  home=$(make_home await-watch)
+  await_file="$home/data/awaited-report.md"
+  run_captain "$home" hold sample-await-call \
+    --title "Review the awaited report" --reason "captain review once DJ's table lands" --repo sample \
+    --await-path "$await_file" \
+    >/dev/null || fail "could not create the deliverable-awaiting captain-held task"
+
+  watch_marker="$home/state/sample-await-call.hold-await-source"
+  assert_present "$watch_marker" "--await-path did not record an armed deliverable watch"
+  source=$(cat "$watch_marker")
+  [ "$source" = "captain-hold-await-sample-await-call" ] \
+    || fail "the recorded watch source id does not match the expected naming: $source"
+
+  printf 'Captain picked the report.\n' > "$home/decision.txt"
+  run_captain "$home" answer sample-await-call --decision-file "$home/decision.txt" >/dev/null \
+    || fail "could not answer the deliverable-awaiting captain-held task"
+  assert_absent "$watch_marker" "answering the hold did not retire its armed deliverable watch"
+  pass "--await-path arms a deliverable watch that answer retires once the hold is closed"
+}
+
+test_rehold_with_a_changed_await_path_rearms_the_watch() {
+  local home await_a await_b watch_marker source spec_file
+  home=$(make_home rehold-await-path)
+  await_a="$home/data/report-a.md"
+  await_b="$home/data/report-b.md"
+  run_captain "$home" hold sample-rehold-await-call \
+    --title "Review once DJ's table lands" --reason "captain review once the table lands at a.md" --repo sample \
+    --await-path "$await_a" \
+    >/dev/null || fail "could not create the deliverable-awaiting captain-held task"
+
+  watch_marker="$home/state/sample-rehold-await-call.hold-await-source"
+  assert_present "$watch_marker" "--await-path did not record an armed deliverable watch"
+  source=$(cat "$watch_marker")
+  spec_file="$home/state/when/when-$source.spec"
+  assert_present "$spec_file" "the initial await watch left no spec behind"
+  assert_grep "$await_a" "$spec_file" "the initial watch's spec does not name the awaited path"
+
+  run_captain "$home" hold sample-rehold-await-call \
+    --reason "captain review once the table lands at b.md" --await-path "$await_b" \
+    >/dev/null || fail "re-holding with a changed --await-path failed"
+
+  assert_present "$watch_marker" "re-holding with a changed --await-path lost the armed deliverable watch"
+  source=$(cat "$watch_marker")
+  spec_file="$home/state/when/when-$source.spec"
+  assert_present "$spec_file" "re-holding with a changed --await-path left no spec behind for the re-armed watch"
+  assert_grep "$await_b" "$spec_file" "re-holding did not arm a fresh watch for the new await-path"
+  if grep -qF "$await_a" "$spec_file"; then
+    fail "the re-armed watch's spec still names the old await-path instead of only the new one"
+  fi
+  pass "re-holding the same task id with a changed --await-path retires the old deliverable watch and arms a fresh one for the new path"
+}
+
 test_release_frees_held_work() {
   local home show out snap
   home=$(make_home release-work)
@@ -890,7 +990,7 @@ snapshot_hold_fields() {  # <home> <task-id>
 test_hold_tier_squadron_page_round_trip() {
   local home show fields
   home=$(make_home hold-tier)
-  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-01T12:00:00Z run_captain "$home" \
+  FM_CAPTAIN_HOLD_NOW=2026-07-01T12:00:00Z run_captain "$home" \
     hold sample-tier-call --title "Pick the sample colour" --repo sample \
     --reason "pick red or blue" --tier urgent --squadron sample-lead \
     --page https://claude.ai/artifact/sample >/dev/null 2>&1 \
@@ -902,25 +1002,25 @@ test_hold_tier_squadron_page_round_trip() {
   [ "$fields" = "urgent recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
     || fail "the snapshot did not read the hold header back: $fields"
 
-  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-10T12:00:00Z run_captain "$home" \
+  FM_CAPTAIN_HOLD_NOW=2026-07-10T12:00:00Z run_captain "$home" \
     hold sample-tier-call --reason "pick red or blue now" >/dev/null 2>&1 \
     || fail "a retry without attributes failed"
   fields=$(snapshot_hold_fields "$home" sample-tier-call)
   [ "$fields" = "urgent recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
     || fail "a retry that did not restate the attributes changed them: $fields"
-  FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" \
+  run_captain "$home" \
     hold sample-tier-call --reason "pick red or blue now" --tier closeout >/dev/null 2>&1 \
     || fail "a retry with a new tier failed"
   fields=$(snapshot_hold_fields "$home" sample-tier-call)
   [ "$fields" = "closeout recorded sample-lead https://claude.ai/artifact/sample 2026-07-01T12:00:00Z" ] \
     || fail "restating the tier did not change only the tier: $fields"
 
-  if FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" hold sample-tier-call \
+  if run_captain "$home" hold sample-tier-call \
     --reason "pick red or blue now" --tier soon >/dev/null 2> "$home/bad-tier.err"; then
     fail "an unknown tier was accepted"
   fi
   assert_grep "closeout, needed, or urgent" "$home/bad-tier.err" "the bad tier refusal did not name the tiers"
-  if FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" hold sample-tier-call \
+  if run_captain "$home" hold sample-tier-call \
     --reason "pick red or blue now" --page 'javascript:alert(1)' >/dev/null 2>&1; then
     fail "a non-web page link was accepted"
   fi
@@ -930,14 +1030,14 @@ test_hold_tier_squadron_page_round_trip() {
   pass "a hold records, keeps, and changes its tier, squadron, and page"
 
   printf 'Red.\n' > "$home/tier-answer.txt"
-  FM_DASHBOARD_URL=http://127.0.0.1:9 run_captain "$home" answer sample-tier-call \
+  run_captain "$home" answer sample-tier-call \
     --decision-file "$home/tier-answer.txt" --release >/dev/null 2>&1 \
     || fail "could not release the tiered call"
   show=$(tasks_in "$home" show sample-tier-call --full)
   assert_not_contains "$show" "Captain hold tier:" "the tier outlived the answered hold"
   assert_not_contains "$show" "Captain hold page:" "the page outlived the answered hold"
   assert_contains "$show" "Resolution mode: released" "the release was not recorded"
-  FM_DASHBOARD_URL=http://127.0.0.1:9 FM_CAPTAIN_HOLD_NOW=2026-07-12T12:00:00Z run_captain "$home" \
+  FM_CAPTAIN_HOLD_NOW=2026-07-12T12:00:00Z run_captain "$home" \
     hold sample-tier-call --reason "a new call on the same work" >/dev/null 2>&1 \
     || fail "could not re-hold the released work"
   fields=$(snapshot_hold_fields "$home" sample-tier-call)
@@ -2717,6 +2817,9 @@ test_uninventoried_report_decision_refuses_completion
 test_completion_gate_attests_and_transfers
 test_answer_records_and_closes
 test_release_frees_held_work
+test_holds_never_touch_the_retired_board
+test_await_path_arms_and_answer_retires_the_deliverable_watch
+test_rehold_with_a_changed_await_path_rearms_the_watch
 test_hold_stamp_precedes_hold_visibility
 test_hold_tier_squadron_page_round_trip
 test_interrupted_answer_preserves_hold_age

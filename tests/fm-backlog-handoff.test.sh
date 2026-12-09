@@ -1344,6 +1344,25 @@ EOF
   pass "registry entry without (home: ...) fails cleanly with has no home"
 }
 
+# The Fleet Dashboard is retired: --card is still accepted so an older caller
+# keeps working, is ignored with a deprecation note, and stages no card record.
+test_deprecated_card_flag_is_accepted_and_ignored() {
+  local home="$TMP_ROOT/card-deprecated-main" sub="$TMP_ROOT/card-deprecated-sub" out
+  setup_homes "$home" "$sub"
+  cat > "$home/data/backlog.md" <<'EOF'
+## Queued
+- [ ] card-item - routed with an old --card flag (repo: alpha)
+
+## Done
+EOF
+  out=$(FM_HOME="$home" "$ROOT/bin/fm-backlog-handoff.sh" design card-item --card 42 2>&1) \
+    || fail "handoff with the deprecated --card flag failed: $out"
+  assert_contains "$out" "--card is deprecated and ignored" "--card did not print its deprecation note"
+  assert_grep 'card-item' "$sub/data/backlog.md" "the item did not reach the secondmate backlog"
+  assert_absent "$home/state/handoff-cards" "a retired board-card record was staged"
+  pass "deprecated --card is accepted, ignored, and stages no card record"
+}
+
 test_handoff_wakes_live_local_receiver
 test_failed_wake_retries_when_the_item_is_already_present
 test_known_receiver_failure_remains_retryable_after_grace
@@ -1368,5 +1387,6 @@ test_registry_home_with_pre_home_parentheses
 test_registry_home_missing_field_fails_cleanly
 test_handoff_warns_when_a_moved_item_still_owes_a_public_reply
 test_handoff_is_silent_about_public_commitments_without_the_relay
+test_deprecated_card_flag_is_accepted_and_ignored
 
 echo "ALL TESTS PASSED"

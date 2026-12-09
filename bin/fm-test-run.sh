@@ -362,7 +362,7 @@ family_for_basename() {
       ;;
     fm-bearings-board-render.test.sh|fm-bearings-snapshot.test.sh|\
     fm-fleet-snapshot-view.test.sh|fm-home-summary-refresh.test.sh|\
-    fm-waiting-on-you.test.sh)
+    fm-waiting-on-you.test.sh|fm-fleet-audit.test.sh)
       printf '%s\n' snapshot-bearings
       ;;
     fm-backend-cmux.test.sh|fm-backend-cmux-smoke.test.sh)
@@ -374,7 +374,7 @@ family_for_basename() {
     fm-backend-orca.test.sh)
       printf '%s\n' orca
       ;;
-    fm-dashboard.test.sh|fm-dashboard-boot.test.sh|fm-dashboard-card-link.test.sh|fm-fleet-audit.test.sh)
+    fm-dashboard.test.sh|fm-dashboard-boot.test.sh)
       printf '%s\n' dashboard
       ;;
     fm-branch-supervision.test.sh|fm-busy-adapter-wiring.test.sh|\
@@ -641,11 +641,10 @@ tests/fm-cursor-primary-live-e2e.test.sh 19
 tests/fm-cursor-primary.test.sh 52444
 tests/fm-daemon.test.sh 25286
 tests/fm-dashboard-boot.test.sh 3980
-tests/fm-dashboard-card-link.test.sh 123798
 tests/fm-dashboard.test.sh 29966
 tests/fm-documentation-audiences.test.sh 788
 tests/fm-extension-binding.test.sh 7244
-tests/fm-fleet-audit.test.sh 60375
+tests/fm-fleet-audit.test.sh 3000
 tests/fm-fleet-snapshot-view.test.sh 8313
 tests/fm-fleet-sync.test.sh 37436
 tests/fm-gate-refuse.test.sh 4827
@@ -1299,13 +1298,6 @@ families_for_changed_path() {
     bin/fm-stow-cascade.sh)
       printf '%s\n' secondmate
       ;;
-    bin/fm-backlog-handoff.sh)
-      # --card links a handed-off item to its board card, and this explicit
-      # arm would otherwise shadow the bin/* reference scan that finds
-      # tests/fm-dashboard-card-link.test.sh.
-      printf '%s\n' secondmate
-      printf '%s\n' dashboard
-      ;;
     bin/fm-session-start.sh|bin/fm-bootstrap.sh|bin/fm-fleet-sync.sh|\
     bin/fm-sessionstart-nudge.sh|bin/fm-startup-network.sh|bin/fm-tangle*|bin/fm-update.sh|\
     bin/fm-gate-refuse*|bin/fm-lock*)
@@ -1389,13 +1381,10 @@ families_for_changed_path() {
       printf '%s\n' pr-forge
       ;;
     bin/fm-teardown.sh)
-      # Teardown owns the card's advance to review (docs/dashboard.md "The
-      # mechanical card link"), so it selects the board suites too.
       # tests/fm-gotmp.test.sh (session-bootstrap) runs the real teardown
       # against a hand-assembled bin/, so it is the suite most sensitive to
       # teardown's sourced-sibling set and has to be selected with it.
       printf '%s\n' pr-forge
-      printf '%s\n' dashboard
       printf '%s\n' session-bootstrap
       ;;
     bin/fm-nm-run-lib.sh)
@@ -1424,10 +1413,8 @@ families_for_changed_path() {
       printf '%s\n' pure-contract-unit
       ;;
     bin/fm-spawn.sh)
-      # Spawn owns --card's first half of the mechanical card link.
       printf '%s\n' backend-dispatch
       printf '%s\n' pure-contract-unit
-      printf '%s\n' dashboard
       ;;
     bin/fm-task-inbox-lib.sh)
       # The steering-inbox record/doorbell/ladder owner: fm-send's data plane

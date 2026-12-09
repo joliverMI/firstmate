@@ -24,12 +24,6 @@ TMP_ROOT=$(fm_test_tmproot fm-waiting-on-you)
 NOW_EPOCH=1796817600 # 2026-12-09T12:00:00Z
 NOW=2026-12-09T12:00:00Z
 
-# Every hold below runs with an unreachable board so no fixture can ever file
-# a card on a real dashboard.
-export FM_DASHBOARD_URL=http://127.0.0.1:9
-export FM_DASHBOARD_CONNECT_TIMEOUT=1
-export FM_DASHBOARD_MAX_TIME=2
-
 make_home() {  # <dir> [secondmate-id]
   local home=$1 id=${2:-}
   mkdir -p "$home/data" "$home/state" "$home/config" "$home/projects/sample"
