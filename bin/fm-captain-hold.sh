@@ -22,8 +22,8 @@
 # Usage:
 #   fm-captain-hold.sh hold <task-id> --reason <reason> \
 #     [--title <title>] [--repo <repo>] [--origin <origin-id>] [--until YYYY-MM-DD] \
-#     [--card-plan <plan>] [--card-captain <id>] [--await-path <path>] \
-#     [--tier closeout|needed|urgent] [--squadron <lead-task-id>] [--page <url>]
+#     [--await-path <path>] [--tier closeout|needed|urgent] \
+#     [--squadron <lead-task-id>] [--link <url> | --page <url>]
 #   fm-captain-hold.sh answer <task-id> --decision-file <path> [--release]
 #   fm-captain-hold.sh answers [<legacy-origin> | --any-origin] --source <provenance>   (keyed answers on stdin)
 #   fm-captain-hold.sh reconcile-requests --source-id <source-id> --source <provenance>   (task ids on stdin)
@@ -34,8 +34,8 @@
 #   fm-captain-hold.sh verify <origin-id>
 #   fm-captain-hold.sh open <task-id>
 #   fm-captain-hold.sh diverged
-#   fm-captain-hold.sh card-task <card-id>
-#   fm-captain-hold.sh resume-pending-cards
+#   fm-captain-hold.sh card-task <card-id>          (retired; always exits 1)
+#   fm-captain-hold.sh resume-pending-cards         (retired; no-op)
 #   fm-captain-hold.sh reconcile list
 #   fm-captain-hold.sh reconcile close <task-id> --evidence-file <path>
 #   fm-captain-hold.sh reconcile note <task-id> --note-file <path>
@@ -55,52 +55,29 @@
 # The hold-set stamp heads the body, and three optional attribute lines sit
 # directly beneath it: `Captain hold tier: <tier>` from `--tier`, `Captain hold
 # squadron: <lead-task-id>` from `--squadron`, and `Captain hold page: <url>`
-# from `--page`. The tier says what kind of wait this is for the captain:
+# from `--link` (`--page` is the same flag under its original name). The tier says what kind of wait this is for the captain:
 # `closeout` is feedback on completed work so it can close, `needed` means work
 # cannot continue or the project cannot finish without him, and `urgent` means
 # substantial work is waiting behind it. An absent tier reads as `needed`, so
 # every hold already on disk keeps listing unchanged; this script never infers a
 # tier, the invoking firstmate or Captain chooses it. `--squadron` names the
-# squadron leader task the call sits under, and `--page` the ask's own page
-# (a published artifact or other http(s) URL). Retrying an active hold keeps
+# squadron leader task the call sits under, and `--link` the ask's own page
+# (a published Claude Artifact or other phone-openable http(s) URL) that the
+# Waiting-on-you page links to. Retrying an active hold keeps
 # every attribute it does not restate, so re-running `hold` with a new `--tier`
 # is how a tier changes; re-holding released work starts a fresh header. The
 # header stays on top while an answer closes, then leaves with the stamp.
 # bin/fm-fleet-snapshot.sh reads these lines; bin/fm-waiting-on-you.sh lists
 # them across the fleet.
 #
-# EVERY CAPTAIN HOLD CARRIES EXACTLY ONE BOARD CARD.
-# `hold` also creates or reuses a Fleet Dashboard card for the task, through
-# `bin/fm-dashboard.sh`, and records the link in `state/<task-id>.hold-card`
-# (card id, one line) so a mate cannot park a question for the captain without
-# one. Default is a `needs-action` card carrying `--reason`; pass `--card-plan
-# <text>` to create a `needs-review` card carrying that plan instead, for a
-# hold that is really asking permission for a recommended action. `--card-captain
-# <id>` selects which board captain the card is filed under (`bin/fm-dashboard.sh
-# captains` lists valid ids); it defaults to `firstmate` and the invoking agent
-# supplies a different one when it genuinely knows whose work this is - this
-# script does not infer it. Re-holding the same task id never mints a second
-# card: the existing link is reused, and the card's own reason or plan is
-# best-effort re-synced to the current ask only while the card itself is still
-# unresolved (`needs_action`/`needs_review`); a card the captain has already
-# moved on from (approved, answered, or otherwise advanced) is left alone. A
-# board the home cannot reach never loses the hold: the task stays held
-# regardless, and the card link is instead staged in
-# `state/<task-id>.hold-card-pending` for `resume-pending-cards` to retry -
-# mirroring the handoff pending-card-link pattern in bin/fm-backlog-handoff.sh.
-# Wire `resume-pending-cards` into every session start and recovery sweep the
-# same way.
-#
-# `card-task <card-id>` is the read-only reverse lookup from a board card to
-# the captain-held task it carries, by scanning `state/*.hold-card`; it prints
-# the task id and exits 0, or exits 1 when no captain hold carries that card.
-# On a `check: dashboard-approval <card-id>` wake for a card this names, read
-# the board's own recorded `plan_approved_text` (`bin/fm-dashboard.sh show
-# <card-id> --json`) and feed it to `answer --decision-file` exactly as any
-# other answer channel does; the board's approval is the captain's own word
-# captured there, never fabricated by an agent reading it. Whether that answer
-# also needs `--release` is the same judgment call `answer` already asks for
-# any other channel - this script does not guess it from the card.
+# NO BOARD CARD. The Fleet Dashboard is retired (docs/dashboard.md): a hold,
+# answer, or release never creates, re-syncs, or advances a board card. The
+# captain sees every open hold on the Waiting-on-you page instead, so `--tier`
+# and `--link` are how a hold says how urgent it is and where its page lives.
+# `--card-plan <plan>` and `--card-captain <id>` are still accepted so older
+# callers keep working; they are ignored with a one-line deprecation note on
+# stderr. `card-task` always exits 1 and `resume-pending-cards` is a no-op; any
+# leftover `state/<task-id>.hold-card*` files from the board era are inert.
 #
 # A hold may also carry `--await-path <path>`, when the reason or plan names a
 # deliverable - a report, a table - that will land at a known path later.
@@ -873,127 +850,12 @@ write_hold_set_stamp() {  # <task-id> <shown-body> <timestamp> <preserve-existin
   rm -f -- "$tmp"
 }
 
-# --- Fleet Dashboard card link, and the deliverable re-test watch ----------
+# --- The deliverable re-test watch -------------------------------------------
 
-DASHBOARD_BIN="$SCRIPT_DIR/fm-dashboard.sh"
 PROCEVENT_WHEN_BIN="$SCRIPT_DIR/fm-procevent-when.sh"
 AWAIT_WATCH_DEADLINE_SECS=2592000
 
-card_link_path() { printf '%s/%s.hold-card\n' "$STATE" "$1"; }
-card_pending_path() { printf '%s/%s.hold-card-pending\n' "$STATE" "$1"; }
-card_advance_pending_path() { printf '%s/%s.hold-card-advance-pending\n' "$STATE" "$1"; }
 await_source_path() { printf '%s/%s.hold-await-source\n' "$STATE" "$1"; }
-
-# Best-effort re-sync of an already-linked card's ask text, only while the
-# card is still unresolved; a card the captain has already moved on from is
-# left exactly as it is.
-sync_dashboard_card() {  # <card-id> <kind> <text>
-  local card_id=$1 kind=$2 text=$3 status
-  command -v jq >/dev/null 2>&1 || return 0
-  status=$("$DASHBOARD_BIN" show "$card_id" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || return 0
-  case "$status" in
-    needs_action|needs_review) : ;;
-    *) return 0 ;;
-  esac
-  if [ "$kind" = needs-review ]; then
-    "$DASHBOARD_BIN" status "$card_id" needs-review --plan "$text" >/dev/null 2>&1 || true
-  else
-    "$DASHBOARD_BIN" status "$card_id" needs-action --reason "$text" >/dev/null 2>&1 || true
-  fi
-}
-
-# Create or reuse the one board card a captain-held task carries. Never fails
-# the hold: a board the home cannot reach defers the link to
-# resume-pending-cards instead of losing the question.
-link_dashboard_card() {  # <task-id> <title> <captain> <kind: needs-action|needs-review> <text>
-  local id=$1 title=$2 captain=$3 kind=$4 text=$5 link pending card_id
-  link=$(card_link_path "$id")
-  if [ -s "$link" ]; then
-    sync_dashboard_card "$(cat "$link")" "$kind" "$text"
-    rm -f -- "$(card_pending_path "$id")"
-    return 0
-  fi
-  if [ "$kind" = needs-review ]; then
-    card_id=$("$DASHBOARD_BIN" add --title "$title" --captain "$captain" --prompt "$title" \
-      --status needs-review --plan "$text" 2>/dev/null | cut -f1) || card_id=''
-  else
-    card_id=$("$DASHBOARD_BIN" add --title "$title" --captain "$captain" --prompt "$title" \
-      --status needs-action --reason "$text" 2>/dev/null | cut -f1) || card_id=''
-  fi
-  if [ -n "$card_id" ]; then
-    (umask 077; printf '%s\n' "$card_id" > "$link") || true
-    rm -f -- "$(card_pending_path "$id")"
-  else
-    pending=$(card_pending_path "$id")
-    (umask 077; printf 'title=%s\ncaptain=%s\nkind=%s\ntext=%s\n' "$title" "$captain" "$kind" "$text" > "$pending") || true
-    printf 'fm-captain-hold: dashboard unreachable; card for %s deferred to resume-pending-cards\n' "$id" >&2
-  fi
-}
-
-# Stage a retry for an advance that could not reach the board, worded and
-# shaped exactly like link_dashboard_card's own deferral to
-# resume-pending-cards. Never fails the close that already happened.
-stage_advance_pending() {  # <task-id> <card-id> <release-0-or-1>
-  local id=$1 card_id=$2 release=$3
-  (umask 077; printf 'card_id=%s\nrelease=%s\n' "$card_id" "$release" \
-    > "$(card_advance_pending_path "$id")") || true
-  printf 'fm-captain-hold: dashboard unreachable; card %s for %s not advanced, deferred to resume-pending-cards\n' \
-    "$card_id" "$id" >&2
-}
-
-# Best-effort: closing a captain hold -- answered or released -- advances its
-# linked card out of the two statuses that mean he is the next step, because
-# his answer just supplied that step himself. A card he has already moved on
-# from (anything but needs_action/needs_review) is left exactly where it is,
-# and so is a card the board cannot answer for at all. A release means the
-# gated work resumes: the card goes to `working` when a crew is genuinely
-# live on the task already, `not_started` otherwise. A plain answer or close
-# means nothing further is owed by the fleet: the card goes to `review`,
-# never `complete`, which only he sets. Either way the status-history note
-# quotes that his answer was recorded. A board that cannot be reached, at
-# either the read or the write, never fails the close: it warns and leaves a
-# pending marker for resume-pending-cards to retry.
-# docs/captain-hold-lifecycle.md "Answering advances the card" is the single
-# owner of this contract.
-advance_hold_card() {  # <task-id> <release-0-or-1>
-  local id=$1 release=$2 link card_id status target note meta backend target_ep live
-  link=$(card_link_path "$id")
-  [ -s "$link" ] || return 0
-  card_id=$(cat "$link") || return 0
-  command -v jq >/dev/null 2>&1 || return 0
-  status=$("$DASHBOARD_BIN" show "$card_id" --json 2>/dev/null | jq -r '.status // empty' 2>/dev/null) || status=
-  if [ -z "$status" ]; then
-    stage_advance_pending "$id" "$card_id" "$release"
-    return 0
-  fi
-  case "$status" in
-    needs_action|needs_review) : ;;
-    *) rm -f -- "$(card_advance_pending_path "$id")"; return 0 ;;
-  esac
-  if [ "$release" = 1 ]; then
-    target=not_started
-    live=0
-    meta="$STATE/$id.meta"
-    if [ -f "$meta" ]; then
-      backend=$(fm_backend_of_meta "$meta" 2>/dev/null) || backend=
-      target_ep=$(fm_backend_target_of_meta "$meta" 2>/dev/null) || target_ep=
-      if [ -n "$backend" ] && [ -n "$target_ep" ] \
-        && [ "$(fm_backend_agent_alive "$backend" "$target_ep" 2>/dev/null)" = alive ]; then
-        live=1
-      fi
-    fi
-    [ "$live" = 1 ] && target=working
-    note="the Admiral's answer was recorded; work resumes"
-  else
-    target=review
-    note="the Admiral's answer was recorded; nothing further is owed by the fleet"
-  fi
-  if "$DASHBOARD_BIN" status "$card_id" "$target" --reason "$note" >/dev/null 2>&1; then
-    rm -f -- "$(card_advance_pending_path "$id")"
-  else
-    stage_advance_pending "$id" "$card_id" "$release"
-  fi
-}
 
 arm_await_watch() {  # <task-id> <await-path>
   local id=$1 path=$2 source
@@ -1026,21 +888,21 @@ validate_hold_attributes() {  # <tier> <squadron> <page>
   esac
   [ -z "$2" ] || validate_slug squadron "$2"
   [ -n "$3" ] || return 0
-  validate_one_line page "$3"
+  validate_one_line link "$3"
   case "$3" in
     https://?*|http://?*) : ;;
-    *) fail "--page must be an http(s) URL: $3" ;;
+    *) fail "--link must be an http(s) URL: $3" ;;
   esac
   case "$3" in
-    *[[:space:]]*|*'"'*|*'<'*|*'>'*|*\\*) fail "--page must be one URL with no spaces, quotes, or angle brackets: $3" ;;
+    *[[:space:]]*|*'"'*|*'<'*|*'>'*|*\\*) fail "--link must be one URL with no spaces, quotes, or angle brackets: $3" ;;
   esac
-  [ "${#3}" -le 2048 ] || fail "--page must be at most 2048 characters"
+  [ "${#3}" -le 2048 ] || fail "--link must be at most 2048 characters"
 }
 
 command_hold() {
-  local id=${1:-} title='' reason='' repo='' origin='' until='' card_plan='' card_captain='firstmate' await_path=''
+  local id=${1:-} title='' reason='' repo='' origin='' until='' await_path=''
   local tier='' squadron='' page=''
-  local show state existing_title body='' hold_kind hold_set occurrence title_for_card
+  local show state existing_title body='' hold_kind hold_set occurrence
   local existing_hold_kind='' existing_held='' preserve_hold_set=0
   [ "$#" -ge 1 ] || { usage >&2; exit 2; }
   shift
@@ -1051,12 +913,13 @@ command_hold() {
       --repo) shift; repo=${1:-} ;;
       --origin) shift; origin=${1:-} ;;
       --until) shift; until=${1:-} ;;
-      --card-plan) shift; card_plan=${1:-} ;;
-      --card-captain) shift; card_captain=${1:-} ;;
+      --card-plan|--card-captain)
+        printf 'fm-captain-hold: %s is deprecated and ignored; the Fleet Dashboard is retired (use --tier and --link)\n' "$1" >&2
+        shift ;;
       --await-path) shift; await_path=${1:-} ;;
       --tier) shift; tier=${1:-} ;;
       --squadron) shift; squadron=${1:-} ;;
-      --page) shift; page=${1:-} ;;
+      --page|--link) shift; page=${1:-} ;;
       *) usage >&2; exit 2 ;;
     esac
     shift
@@ -1065,10 +928,6 @@ command_hold() {
   validate_hold_attributes "$tier" "$squadron" "$page"
   validate_one_line reason "$reason"
   case "$reason" in *'('*|*')'*) fail "reason must not contain parentheses (tasks-axi hold contract)" ;; esac
-  if [ -n "$card_plan" ]; then
-    validate_one_line card-plan "$card_plan"
-  fi
-  validate_slug card-captain "$card_captain"
   if [ -n "$origin" ]; then
     validate_slug origin-id "$origin"
   fi
@@ -1140,12 +999,6 @@ command_hold() {
   [ -n "$(body_hold_set_timestamp "$(show_field_value "$show" body)")" ] \
     || fail "task $id lost its hold-set stamp while being held"
   publish_parent_hold "$id" "$occurrence" needs-decision "$reason"
-  title_for_card=${title:-$(show_field_value "$show" title)}
-  if [ -n "$card_plan" ]; then
-    link_dashboard_card "$id" "$title_for_card" "$card_captain" needs-review "$card_plan"
-  else
-    link_dashboard_card "$id" "$title_for_card" "$card_captain" needs-action "$reason"
-  fi
   if [ -n "$await_path" ]; then
     retire_await_watch "$id"
     arm_await_watch "$id" "$await_path"
@@ -1192,7 +1045,6 @@ close_answered() {  # <task-id> <release-0-or-1>
     tasks_axi "done" "$1" >/dev/null || fail "could not close answered captain-held task $1"
   fi
   retire_await_watch "$1"
-  advance_hold_card "$1" "$2"
 }
 
 remove_interrupted_answer_stamp() {  # <task-id>
@@ -1270,7 +1122,6 @@ command_answer() {
     body_has_resolution_record "$(show_field "$show" body)" \
       || fail "captain-held task $id did not retain its durable resolution record"
     retire_await_watch "$id"
-    advance_hold_card "$id" 0
     publish_parent_resolution_then_retire "$id" "$occurrence" "answered (repaired)"
     printf 'repaired: %s\n' "$id"
     return 0
@@ -2061,77 +1912,16 @@ EOF
   done
 }
 
-# Reverse lookup: which captain-held task carries this board card? Read-only,
-# scans state/*.hold-card. Prints the task id and exits 0 when found, else
-# exits 1 with no output.
+# Retired with the Fleet Dashboard (docs/dashboard.md). Kept as stable no-ops
+# so an older caller, such as a bootstrap or recovery sweep from before the
+# board's retirement, neither fails nor creates a card.
 command_card_task() {  # <card-id>
-  local card_id=${1:-} f content
-  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
-  [ -n "$card_id" ] || fail "card-id is required"
-  for f in "$STATE"/*.hold-card; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    content=$(cat "$f" 2>/dev/null) || continue
-    if [ "$content" = "$card_id" ]; then
-      printf '%s\n' "$(basename "$f" .hold-card)"
-      return 0
-    fi
-  done
+  printf 'fm-captain-hold: card-task is retired with the Fleet Dashboard; no hold carries a board card\n' >&2
   return 1
 }
 
-# Retry every deferred card link or advance left by a board that was
-# unreachable at hold or close time. Best-effort and idempotent: a still-
-# unreachable board leaves its pending marker in place for the next sweep.
-# Meant to be called from every session start and recovery sweep, the same
-# way bin/fm-backlog-handoff.sh --resume-pending is.
 command_resume_pending_cards() {
-  local f id title captain kind text card_id linked=0 release
-  [ "$#" -eq 0 ] || { usage >&2; exit 2; }
-  for f in "$STATE"/*.hold-card-pending; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    id=$(basename "$f" .hold-card-pending)
-    acquire_task_control_lock "$id"
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
-      title=$(sed -n 's/^title=//p' "$f" | head -1)
-      captain=$(sed -n 's/^captain=//p' "$f" | head -1)
-      kind=$(sed -n 's/^kind=//p' "$f" | head -1)
-      text=$(sed -n 's/^text=//p' "$f" | head -1)
-      if [ -n "$title" ] && [ -n "$kind" ] && [ -n "$text" ]; then
-        [ -n "$captain" ] || captain=firstmate
-        if [ "$kind" = needs-review ]; then
-          card_id=$("$DASHBOARD_BIN" add --title "$title" --captain "$captain" --prompt "$title" \
-            --status needs-review --plan "$text" 2>/dev/null | cut -f1) || card_id=''
-        else
-          card_id=$("$DASHBOARD_BIN" add --title "$title" --captain "$captain" --prompt "$title" \
-            --status needs-action --reason "$text" 2>/dev/null | cut -f1) || card_id=''
-        fi
-        if [ -n "$card_id" ]; then
-          (umask 077; printf '%s\n' "$card_id" > "$(card_link_path "$id")") || true
-          rm -f -- "$f"
-          printf 'linked: %s -> %s\n' "$id" "$card_id"
-          linked=$((linked + 1))
-        fi
-      fi
-    fi
-    fm_lock_release "$CAPTAIN_CONTROL_LOCK" || true
-    CAPTAIN_CONTROL_LOCK_HELD=0
-  done
-  for f in "$STATE"/*.hold-card-advance-pending; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    id=$(basename "$f" .hold-card-advance-pending)
-    acquire_task_control_lock "$id"
-    if [ -f "$f" ] && [ ! -L "$f" ]; then
-      release=$(sed -n 's/^release=//p' "$f" | head -1)
-      advance_hold_card "$id" "${release:-0}"
-      if [ ! -f "$f" ]; then
-        printf 'advanced: %s\n' "$id"
-        linked=$((linked + 1))
-      fi
-    fi
-    fm_lock_release "$CAPTAIN_CONTROL_LOCK" || true
-    CAPTAIN_CONTROL_LOCK_HELD=0
-  done
-  printf 'resume-pending-cards: linked=%s\n' "$linked"
+  printf 'resume-pending-cards: the Fleet Dashboard is retired; nothing to resume\n'
 }
 
 # Still an open captain call? Exit 0 yes, 1 no, 2 cannot tell (see the header).

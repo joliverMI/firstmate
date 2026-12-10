@@ -1130,7 +1130,7 @@ test_no_path_can_set_needs_action_without_an_ask() {
 }
 
 # The deprecated spelling has to keep WORKING, not merely be tolerated: the
-# fleet auditor's sweep, bin/fm-dashboard-link-lib.sh, and any agent holding an
+# fleet auditor's old sweep, the board-era card-link helpers, and any agent holding an
 # older copy of the doctrine all still say needs-attention. It must land on
 # needs_action, and it must never be echoed back as a status of its own.
 test_needs_attention_is_an_accepted_input_alias_and_never_an_output() {

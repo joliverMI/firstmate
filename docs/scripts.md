@@ -19,9 +19,9 @@ The shared no-mistakes gate refusal for fleet lifecycle entrypoints is summarize
 | `fm-fleet-view.sh`       | Render the fleet snapshot as a human Markdown view                                   |
 | `fm-bearings-snapshot.sh` | Project the bounded remote-ledger fleet snapshot to compact TOON; `--include-prs` adds live GitHub enrichment |
 | `fm-status-board.sh`     | Render the bearings classification and fleet snapshot detail into the captain's five-section web status board |
-| `fm-dashboard.sh`        | The only agent-facing command surface for the Admiral's Fleet Dashboard task board and its server process ([dashboard.md](dashboard.md)) |
-| `fm-fleet-audit-tick.sh` | The fleet auditor's host-cron timer: heartbeats every invocation, sweeps when the dashboard's own interval setting says it is due ([dashboard.md](dashboard.md#the-timer)) |
-| `fm-fleet-audit-sweep.sh` | One fleet-auditor sweep - claims the dashboard's sweep lock, runs the mechanical checks, records the result; used by both the timer and the Force Audit button |
+| `fm-dashboard.sh`        | Retired Fleet Dashboard; kept only to stop or uninstall a board still running on a host ([dashboard.md](dashboard.md)) |
+| `fm-fleet-audit-tick.sh` | Retired cron timer; a silent no-op so an installed cron entry neither fails nor mails ([dashboard.md](dashboard.md)) |
+| `fm-fleet-audit-sweep.sh` | One fleet-auditor sweep over every open captain ask: reports holds with no tier, asks with no page, and asks waiting over a week, read-only |
 | `fm-bearings-board.sh`   | Build and arm the stable interactive `/bearings lavish` fleet board                  |
 | `fm-secondmate-reconcile.sh` | Queue Bearings reconcile requests for later supervision delivery and ask each mismatched home through its durable inbox with a per-home cooldown |
 | `fm-update.sh`           | Fast-forward-only self-update of firstmate and local or remote secondmate homes, classifying every live mate left on the target commit for restart or fallback nudge |

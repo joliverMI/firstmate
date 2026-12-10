@@ -925,8 +925,10 @@ test_scout_and_secondmate_scaffold() {
   assert_present "$brief" "scout brief was not scaffolded"
   assert_grep "SCOUT task" "$brief" "scout brief must declare itself a scout task"
   assert_grep "report.md" "$brief" "scout brief must point at the report deliverable"
-  assert_grep "you may host the Lavish review loop yourself" "$brief" \
-    "scout brief must mention the option to host a Lavish review loop"
+  assert_grep "publish it as a Claude Artifact and republish each revision at the same link" "$brief" \
+    "scout brief must send captain-facing pages to a published Claude Artifact"
+  assert_grep "A Lavish page is for your own local review loop only" "$brief" \
+    "scout brief must keep Lavish to the scout's own local loop"
   assert_grep "## Captain's intent" "$brief" "scout brief missing Captain's intent subsection"
   assert_grep "## Firstmate spec" "$brief" "scout brief missing Firstmate spec subsection"
   assert_grep "{FIRSTMATE_SPEC}" "$brief" "scout brief missing the spec placeholder"

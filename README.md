@@ -185,7 +185,7 @@ Claude and grok use the slash form shown here; codex uses the same names with `$
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `/afk`             | Enter away-mode supervision: the sub-supervisor self-handles routine notifications in bash, escalates captain-relevant events and bounded declared-external-wait rechecks as batched digests, and actively alerts if delivery gets stuck while you step away |
 | `/ahoy`            | Recap visible session events since the prior real captain message plus visibly unanswered captain decisions, then guide the captain through any open decisions one at a time in agent-judged impact order; fall back to Bearings when invoked as the session's first real captain message |
-| `/bearings`        | Generate a concise four-section chat digest from bounded local fleet and registered-secondmate state, including registered remote-home ledgers; use `/bearings file` to also replace today's dated report in `data/`, use `/bearings lavish` to also build and arm the interactive fleet board, and add `include PRs` when live PR enrichment is wanted |
+| `/bearings`        | Generate a concise four-section chat digest from bounded local fleet and registered-secondmate state, including registered remote-home ledgers; use `/bearings file` to also replace today's dated report in `data/`, and add `include PRs` when live PR enrichment is wanted (`/bearings lavish` is retired - see the "Waiting on you" page instead) |
 | `/updatefirstmate` | Fast-forward the running firstmate and its secondmates from each checkout's own configured upstream, then persist and restart every live mate successfully left on the target commit - including already-current homes - with an honest re-read nudge only when restart cannot be proven |
 | `/stow`            | Sweep the session for uncaptured durable knowledge, persist the open work records this session knows are unfiled or now wrong, curate tiered startup memory with decay and cold archival, enforce each home's budget or surface the required decision, cascade to registered second mates, and report what is safe to reset |
 | `/grill-me`        | Relentlessly interview you to stress-test a plan or design before you commit to it, round by round, until nothing is left silently assumed; firstmate and the secondmate captains it talks to directly carry this, workers never grill you yourself (vendored from [mattpocock/skills](https://github.com/mattpocock/skills), MIT) |
@@ -196,8 +196,7 @@ Bearings invocation examples:
 - `/bearings include PRs` keeps chat-only mode and opts into live PR enrichment.
 - `/bearings file` replaces today's `data/status-report-<YYYY-MM-DD>.md` from scratch and links it from the four-section chat digest.
 - `/bearings file include PRs` combines the dated report with live PR enrichment.
-- `/bearings lavish` rebuilds and arms the interactive fleet board, where the captain answers Captain's Call items directly, and links its URL from the four-section chat digest.
-- `/bearings lavish include PRs` combines the board with live PR enrichment.
+- `/bearings lavish` is retired; the captain's open calls live on the fleet-wide "Waiting on you" page instead (see [docs/dashboard.md](docs/dashboard.md)).
 
 Agent-only reference skills live under `.agents/skills/` and are loaded by firstmate at the trigger points named in [`AGENTS.md`](AGENTS.md).
 
@@ -215,7 +214,7 @@ Firstmate's skills live in two separate places with different audiences:
 
 - [docs/architecture.md](docs/architecture.md) - maintainer architecture for the crew, supervision, worktrees, secondmates, and project modes.
 - [docs/configuration.md](docs/configuration.md) - environment variables, `FM_HOME`, runtime backend selection, optional Relay and its X and Discord setup steps, trusted external process-event adapter setup, the files you set, and harness support.
-- [docs/dashboard.md](docs/dashboard.md) - current setup, reachability, persistence, and the drift-risk tradeoff behind the Admiral's Fleet Dashboard task board.
+- [docs/dashboard.md](docs/dashboard.md) - the Admiral's Fleet Dashboard's retirement, what replaced it, and how to stop a board that is still running.
 - [docs/extension-bindings.md](docs/extension-bindings.md) - maintainer architecture for the narrow trusted external `process-event-adapter/1` package, binding, handshake, and evidence boundary.
 - [docs/remote-secondmates.md](docs/remote-secondmates.md) - current setup, routing, transfer, recovery, and safety behavior for whole-home remote second mates.
 - [docs/calm.md](docs/calm.md) - current Pi `/calm` behavior and supported presentation limits.

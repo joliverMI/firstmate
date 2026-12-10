@@ -20,7 +20,6 @@
 #                 "BOOTSTRAP_INFO: nudged fm-<id> with '<message>'",
 #                 "SECONDMATE_LIVENESS: secondmate <id>: skipped: <reason>|respawn failed after <cause>: <reason>",
 #                 "SECONDMATE_HANDOFF: secondmate <id>: pending delivery: <n> item(s)",
-#                 "SECONDMATE_HANDOFF: secondmate <id>: pending card link(s): <n>",
 #                 "FMX: X mode on ..." or "FMX: X mode off ...".
 #          When a RUNNING secondmate home is fast-forwarded, its target is
 #          firstmate's own current default-branch commit. A local worktree uses
@@ -857,63 +856,31 @@ secondmate_liveness_one() {  # <meta> <id>
 }
 
 secondmate_handoff_resume() {
-  # Two kinds of pending work exist: an undelivered remote outbox, and a
-  # dashboard card link a handoff of either route staged and could not finish
-  # (bin/fm-backlog-handoff.sh). A home with only local secondmates has the
-  # second without ever having the first, so gating on the outbox directory
-  # alone would skip the resume that exists to complete those links.
-  if [ -d "$DATA/handoff" ] || [ -d "$STATE/handoff-cards" ]; then
+  # The one kind of pending handoff work: an undelivered remote outbox
+  # (bin/fm-backlog-handoff.sh). The board-card links older homes also staged
+  # here are retired with the Fleet Dashboard (docs/dashboard.md).
+  if [ -d "$DATA/handoff" ]; then
     "$SCRIPT_DIR/fm-backlog-handoff.sh" --resume-pending >/dev/null 2>&1 || true
-  fi
-  # A captain hold whose board card could not be created when it was first
-  # held (bin/fm-captain-hold.sh hold) stages the same shape of pending record
-  # under state/<id>.hold-card-pending; retry it on the same network-gated
-  # cadence as the handoff resume above, so a board that was briefly
-  # unreachable never leaves a captain call without the one card that makes it
-  # visible to the board's own age checks.
-  if compgen -G "$STATE"'/*.hold-card-pending' >/dev/null 2>&1; then
-    "$SCRIPT_DIR/fm-captain-hold.sh" resume-pending-cards >/dev/null 2>&1 || true
   fi
 }
 
-# The two independent kinds of pending handoff state secondmate_handoff_resume
-# above sweeps, each reported on its own line so a secondmate can owe one
-# without the other. A purely local secondmate never has an outbox at all, and
-# the resume that retries its stranded card links runs unattended with its
-# stderr discarded and is deliberately barred from the fleet audit log, so this
-# marker is the only surface a pair the board will not answer for ever reaches.
-# Both halves only ever READ: retiring a pair stays --resume-pending's job, and
-# each line reports the record's current size rather than a running total, so a
-# session start that changes nothing reports the same thing again.
+# Report each undelivered remote outbox secondmate_handoff_resume above
+# retries. Only ever READS, and reports the outbox's current size rather than a
+# running total, so a session start that changes nothing reports the same thing
+# again.
 secondmate_handoff_detect() {
-  local outbox record id count
-  if [ -d "$DATA/handoff" ]; then
-    for outbox in "$DATA/handoff"/*.outbox.md; do
-      [ -e "$outbox" ] || continue
-      id=$(basename "$outbox" .outbox.md)
-      case "$id" in ''|*[!A-Za-z0-9._-]*) id=unknown ;; esac
-      if [ ! -f "$outbox" ] || [ -L "$outbox" ]; then
-        echo "SECONDMATE_HANDOFF: secondmate $id: pending delivery: unsafe outbox"
-        continue
-      fi
-      count=$(awk '/^- \[[ x]\] / { count++ } END { print count + 0 }' "$outbox" 2>/dev/null || printf unknown)
-      echo "SECONDMATE_HANDOFF: secondmate $id: pending delivery: $count item(s)"
-    done
-  fi
-  [ -d "$STATE/handoff-cards" ] || return 0
-  for record in "$STATE/handoff-cards"/*; do
-    [ -e "$record" ] || continue
-    id=$(basename "$record")
+  local outbox id count
+  [ -d "$DATA/handoff" ] || return 0
+  for outbox in "$DATA/handoff"/*.outbox.md; do
+    [ -e "$outbox" ] || continue
+    id=$(basename "$outbox" .outbox.md)
     case "$id" in ''|*[!A-Za-z0-9._-]*) id=unknown ;; esac
-    if [ ! -f "$record" ] || [ -L "$record" ]; then
-      echo "SECONDMATE_HANDOFF: secondmate $id: pending card link(s): unsafe record"
+    if [ ! -f "$outbox" ] || [ -L "$outbox" ]; then
+      echo "SECONDMATE_HANDOFF: secondmate $id: pending delivery: unsafe outbox"
       continue
     fi
-    # NF rather than a line count: awk counts an unterminated final line as a
-    # record (the hand-edit bin/fm-backlog-handoff.sh anticipates), and a blank
-    # line is not a pending pair.
-    count=$(awk 'NF { count++ } END { print count + 0 }' "$record" 2>/dev/null || printf unknown)
-    [ "$count" = 0 ] || echo "SECONDMATE_HANDOFF: secondmate $id: pending card link(s): $count"
+    count=$(awk '/^- \[[ x]\] / { count++ } END { print count + 0 }' "$outbox" 2>/dev/null || printf unknown)
+    echo "SECONDMATE_HANDOFF: secondmate $id: pending delivery: $count item(s)"
   done
 }
 
