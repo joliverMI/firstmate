@@ -410,6 +410,94 @@ run_bootstrap() {  # <fakebin> <home> <pane-cmd> <call-log> [extra env...] -> st
     env "$@" "$ROOT/bin/fm-bootstrap.sh" 2>&1
 }
 
+task_set_lock_path() {  # <state-dir>
+  local state=$1
+  # shellcheck source=/dev/null
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_task_set_lock_path "$state" )
+}
+
+# hold_task_set_lock_for <state-dir> <seconds>: take the primary's own
+# task-set lock in a background holder that releases it on its own after
+# <seconds>, standing in for a second fresh spawn mid-publication (the exact
+# collision secondmate_respawn_retry_busy exists to survive) for a bounded,
+# deterministic window rather than racing on timing. Echoes "<holder-pid>
+# <lock-path>"; the lock is confirmed present before this returns.
+hold_task_set_lock_for() {  # <state-dir> <seconds>
+  local state=$1 seconds=$2 lock holder i=0
+  lock=$(task_set_lock_path "$state") || return 1
+  [ -n "$lock" ] || return 1
+  (
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_try_acquire "$lock" || exit 1
+    sleep "$seconds"
+    fm_lock_release "$lock"
+  ) >/dev/null 2>&1 &
+  # shellcheck disable=SC2031 # The background PID is captured immediately in this shell.
+  holder=$!
+  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -e "$lock" ] || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    return 1
+  }
+  printf '%s %s\n' "$holder" "$lock"
+}
+
+test_sweep_retries_through_task_set_lock_collision() {
+  local w fb tmuxfb log out held holder lock
+  w=$(new_world sweep-lock-collision)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+
+  # Stand in for a second secondmate's own concurrent relaunch publishing into
+  # this same primary home: hold the lock for less than the retry bound below,
+  # then let it free up on its own.
+  held=$(hold_task_set_lock_for "$w/home/state" 0.6) \
+    || fail "could not stage a held task-set lock"
+  holder=${held%% *}
+  lock=${held#* }
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=40 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.1)
+  wait "$holder" 2>/dev/null || true
+
+  assert_not_contains "$out" "respawn failed" \
+    "a task-set lock collision that clears within the retry bound must not surface as a failure"
+  assert_contains "$(cat "$log")" "new-window" \
+    "a secondmate that lost the task-set lock race must still be relaunched once the lock frees up"
+  [ ! -e "$lock" ] || fail "the retried respawn left a stale task-set lock behind"
+  pass "sweep: a task-set lock collision at session start is retried until the secondmate comes back"
+}
+
+test_sweep_gives_up_after_lock_stays_busy_past_bound() {
+  local w fb tmuxfb log out held holder lock
+  w=$(new_world sweep-lock-busy-past-bound)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+
+  # Hold the lock well past the bound the sweep is configured to give up at.
+  held=$(hold_task_set_lock_for "$w/home/state" 3) \
+    || fail "could not stage a held task-set lock"
+  holder=${held%% *}
+  lock=${held#* }
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=3 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.1)
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+
+  assert_contains "$out" "SECONDMATE_LIVENESS: secondmate sm1: respawn failed after recorded endpoint confidently missing: the task-set lock stayed busy past the retry bound" \
+    "a task-set lock still busy past the retry bound must be reported by name, not folded into a generic spawn failure"
+  [ ! -s "$log" ] || fail "a retry that never got the lock must never launch a window: $(cat "$log")"
+  pass "sweep: a task-set lock still busy past the retry bound is reported, with no launch and no duplicate"
+}
+
 test_sweep_respawns_confirmed_dead_secondmate() {
   local w fb tmuxfb log out
   w=$(new_world sweep-dead)
@@ -618,5 +706,7 @@ test_sweep_never_acts_on_unverified_harness_dead_reading
 test_sweep_converges_no_retouch_once_alive
 test_sweep_skipped_under_detect_only
 test_sweep_noop_with_no_secondmate_meta
+test_sweep_retries_through_task_set_lock_collision
+test_sweep_gives_up_after_lock_stays_busy_past_bound
 
 echo "# all fm-secondmate-liveness tests passed"
