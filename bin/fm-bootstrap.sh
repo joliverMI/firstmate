@@ -816,6 +816,7 @@ secondmate_respawn_retry_busy() {  # <id> <recheck-state-command...>
 
 # recheck-state-command for a local secondmate: prints the freshly probed
 # agent state (alive/dead/missing/ambiguous/unreadable/...).
+# shellcheck disable=SC2329 # Invoked indirectly via "$@" from secondmate_respawn_retry_busy.
 secondmate_recheck_state_local() {  # <backend> <target>
   local st
   st=$(fm_backend_agent_state "$1" "$2" 2>/dev/null) || st=unreadable
@@ -825,6 +826,7 @@ secondmate_recheck_state_local() {  # <backend> <target>
 # recheck-state-command for a remote secondmate: prints the freshly probed
 # agent state; a failed probe itself is reported as unreadable rather than
 # conflated with a confirmed dead/missing state.
+# shellcheck disable=SC2329 # Invoked indirectly via "$@" from secondmate_respawn_retry_busy.
 secondmate_recheck_state_remote() {  # <id>
   local out
   if out=$("$SCRIPT_DIR/fm-on.sh" "$1" fm-remote-secondmate-control.sh state "$1" < /dev/null 2>/dev/null); then
