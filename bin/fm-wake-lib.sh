@@ -1125,6 +1125,14 @@ fm_task_set_lock_path() {  # <state-dir>
   printf '%s/.task-set.lock\n' "$state"
 }
 
+# The exact exit code a fresh spawn uses when fm_task_set_lock_path's single
+# try finds the lock busy, as opposed to any other spawn failure. A caller
+# that wants to retry only that exact collision (e.g. several secondmates
+# relaunching in parallel at session start) checks this code rather than
+# matching the refusal's message text, which is free to reword.
+# shellcheck disable=SC2034 # Read by sourcing callers (fm-spawn.sh, fm-bootstrap.sh).
+FM_SPAWN_TASK_SET_BUSY_EXIT=5
+
 # The top-most firstmate home reachable from this one on THIS machine, used as
 # the single anchor every local home agrees on for machine-local shared state.
 #

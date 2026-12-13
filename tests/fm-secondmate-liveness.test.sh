@@ -366,6 +366,138 @@ SH
   printf '%s\n' "$fakebin"
 }
 
+# make_liveness_tmux_multi <dir>: like make_liveness_tmux, but keyed by the
+# actual window name each tmux invocation addresses (parsed off "-n" for
+# new-window/kill-window and off the "session:window" target for list-windows/
+# list-panes/display-message), so two secondmate ids probed and relaunched
+# within the same sweep run are tracked independently instead of the
+# single-id fixture's shared, unkeyed state. FM_TEST_NEWWINDOW_SLEEP, if set,
+# is slept inside new-window - while the real fm-spawn.sh this sweep drives
+# still holds its own task-set lock - so a real collision between two
+# sibling respawns can be forced deterministically instead of raced on timing.
+make_liveness_tmux_multi() {
+  local dir=$1 fakebin
+  fakebin=$(fm_fakebin "$dir")
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+set -u
+mode=${FM_TEST_PANE_CMD:-zsh}
+name=
+prev=
+for a in "$@"; do
+  case "$prev" in
+    -n) name=$a ;;
+    -t) name=${a#*:} ;;
+  esac
+  prev=$a
+done
+created="${FM_TMUX_CALL_LOG:?}.created.${name:-_}"
+killed="${FM_TMUX_CALL_LOG}.killed.${name:-_}"
+case "${1:-}" in
+  display-message)
+    for a in "$@"; do
+      case "$a" in
+        *pane_current_command*)
+          if [ -e "$created" ] && [ ! -e "$killed" ]; then
+            printf '%s\n' codex; exit 0
+          fi
+          case "$mode" in
+            missing) printf '%s\n' node; exit 0 ;;
+            unreadable) exit 1 ;;
+            *) printf '%s\n' "$mode"; exit 0 ;;
+          esac
+          ;;
+      esac
+    done
+    exit 0
+    ;;
+  list-windows)
+    # -t here addresses a SESSION ("=firstmate"), never a window: every real
+    # caller on this path (fm_backend_tmux_exact_target_named's own listing,
+    # its missing/unreadable fallback, and fm-spawn.sh's duplicate-window
+    # check) lists the whole session and matches a window name out of the
+    # result, so this fake must enumerate every live (created, not yet
+    # killed) window by id, not try to resolve one window name from -t.
+    [ "$mode" = unreadable ] && exit 1
+    win_fmt=name
+    for a in "$@"; do case "$a" in *'#{window_id}'*) win_fmt=id ;; esac; done
+    i=0
+    for c in "${FM_TMUX_CALL_LOG:?}.created."*; do
+      [ -e "$c" ] || continue
+      wname=${c##*.created.}
+      [ -e "${FM_TMUX_CALL_LOG}.killed.${wname}" ] && continue
+      i=$((i + 1))
+      case "$win_fmt" in
+        id) printf '@%s %s\n' "$i" "$wname" ;;
+        *) printf '%s\n' "$wname" ;;
+      esac
+    done
+    exit 0
+    ;;
+  list-panes)
+    [ "$mode" = unreadable ] && exit 1
+    for c in "${FM_TMUX_CALL_LOG:?}.created."*; do
+      [ -e "$c" ] || continue
+      [ -e "${FM_TMUX_CALL_LOG}.killed.${c##*.created.}" ] && continue
+      exit 0
+    done
+    [ "$mode" = missing ] && exit 1
+    exit 0
+    ;;
+  new-window|kill-window)
+    printf '%s %s\n' "$name" "$*" >> "${FM_TMUX_CALL_LOG:?}"
+    [ "${1:-}" = kill-window ] && : > "$killed"
+    if [ "${1:-}" = new-window ]; then
+      [ -z "${FM_TEST_NEWWINDOW_SLEEP:-}" ] || sleep "$FM_TEST_NEWWINDOW_SLEEP"
+      rm -f "$killed"
+      : > "$created"
+    fi
+    exit 0
+    ;;
+  has-session) exit 0 ;;
+esac
+exit 0
+SH
+  chmod +x "$fakebin/tmux"
+  printf '%s\n' "$fakebin"
+}
+
+# make_liveness_tmux_then_unreadable <dir>: the sweep's first ever probe (the
+# initial fm_backend_agent_state read, before any respawn attempt) reads as
+# confidently missing, exactly like make_liveness_tmux's "missing" mode;
+# every tmux call after that first one fails outright, standing in for the
+# endpoint going transiently unreadable precisely when a later retry's own
+# recheck (secondmate_recheck_state_local) goes to re-probe it.
+make_liveness_tmux_then_unreadable() {
+  local dir=$1 fakebin
+  fakebin=$(fm_fakebin "$dir")
+  cat > "$fakebin/tmux" <<'SH'
+#!/usr/bin/env bash
+set -u
+tripped="${FM_TMUX_CALL_LOG:?}.tripped"
+if [ -e "$tripped" ]; then
+  exit 1
+fi
+case "${1:-}" in
+  display-message) exit 0 ;;
+  list-windows)
+    : > "$tripped"
+    printf 'main\n'
+    exit 0
+    ;;
+  list-panes) exit 1 ;;
+  new-window|kill-window)
+    printf '%s\n' "$*" >> "${FM_TMUX_CALL_LOG:?}"
+    exit 0
+    ;;
+  has-session) exit 0 ;;
+esac
+exit 0
+SH
+  chmod +x "$fakebin/tmux"
+  printf '%s\n' "$fakebin"
+}
+
 # new_world <name>: a scratch firstmate HOME (state/, watcher beacon, pinned
 # harness) with no kind=secondmate meta yet. FM_ROOT is left to resolve
 # naturally to the real checkout under test ($ROOT), exactly as production
@@ -408,6 +540,161 @@ run_bootstrap() {  # <fakebin> <home> <pane-cmd> <call-log> [extra env...] -> st
   PATH="$fb:$BASE_PATH" TMUX='' FM_BACKEND=tmux FM_HOME="$home" \
     FM_TEST_PANE_CMD="$cmd" FM_TMUX_CALL_LOG="$log" \
     env "$@" "$ROOT/bin/fm-bootstrap.sh" 2>&1
+}
+
+task_set_lock_path() {  # <state-dir>
+  local state=$1
+  # shellcheck source=/dev/null
+  ( . "$ROOT/bin/fm-wake-lib.sh"; fm_task_set_lock_path "$state" )
+}
+
+# hold_task_set_lock_for <state-dir> <seconds>: take the primary's own
+# task-set lock in a background holder that releases it on its own after
+# <seconds>, standing in for a second fresh spawn mid-publication (the exact
+# collision secondmate_respawn_retry_busy exists to survive) for a bounded,
+# deterministic window rather than racing on timing. Echoes "<holder-pid>
+# <lock-path>"; the lock is confirmed present before this returns.
+hold_task_set_lock_for() {  # <state-dir> <seconds>
+  local state=$1 seconds=$2 lock holder i=0
+  lock=$(task_set_lock_path "$state") || return 1
+  [ -n "$lock" ] || return 1
+  (
+    # shellcheck source=/dev/null
+    . "$ROOT/bin/fm-wake-lib.sh"
+    fm_lock_try_acquire "$lock" || exit 1
+    sleep "$seconds"
+    fm_lock_release "$lock"
+  ) >/dev/null 2>&1 &
+  # shellcheck disable=SC2031 # The background PID is captured immediately in this shell.
+  holder=$!
+  while [ ! -e "$lock" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -e "$lock" ] || {
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    return 1
+  }
+  printf '%s %s\n' "$holder" "$lock"
+}
+
+test_sweep_retries_through_task_set_lock_collision() {
+  local w fb tmuxfb log out held holder lock
+  w=$(new_world sweep-lock-collision)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+
+  # Stand in for a second secondmate's own concurrent relaunch publishing into
+  # this same primary home: hold the lock for less than the retry bound below,
+  # then let it free up on its own.
+  held=$(hold_task_set_lock_for "$w/home/state" 0.6) \
+    || fail "could not stage a held task-set lock"
+  holder=${held%% *}
+  lock=${held#* }
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=40 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.1)
+  wait "$holder" 2>/dev/null || true
+
+  assert_not_contains "$out" "respawn failed" \
+    "a task-set lock collision that clears within the retry bound must not surface as a failure"
+  assert_contains "$(cat "$log")" "new-window" \
+    "a secondmate that lost the task-set lock race must still be relaunched once the lock frees up"
+  [ ! -e "$lock" ] || fail "the retried respawn left a stale task-set lock behind"
+  pass "sweep: a task-set lock collision at session start is retried until the secondmate comes back"
+}
+
+test_sweep_gives_up_after_lock_stays_busy_past_bound() {
+  local w fb tmuxfb log out held holder lock
+  w=$(new_world sweep-lock-busy-past-bound)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux "$w")
+  log="$w/calls.log"; : > "$log"
+
+  # Hold the lock well past the bound the sweep is configured to give up at.
+  held=$(hold_task_set_lock_for "$w/home/state" 3) \
+    || fail "could not stage a held task-set lock"
+  holder=${held%% *}
+  lock=${held#* }
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=3 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.1)
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+
+  assert_contains "$out" "SECONDMATE_LIVENESS: secondmate sm1: respawn failed after recorded endpoint confidently missing: the task-set lock stayed busy past the retry bound" \
+    "a task-set lock still busy past the retry bound must be reported by name, not folded into a generic spawn failure"
+  [ ! -s "$log" ] || fail "a retry that never got the lock must never launch a window: $(cat "$log")"
+  pass "sweep: a task-set lock still busy past the retry bound is reported, with no launch and no duplicate"
+}
+
+# The real self-collision this sweep used to cause: two dead secondmates in
+# one run, parallel mode on (bootstrap_parallel_begin is unconditional, so
+# any two-meta run already exercises it), each relaunched through the real
+# fm-spawn.sh, which holds the real per-home task-set lock for its whole
+# lifetime. FM_TEST_NEWWINDOW_SLEEP forces that hold to outlast a
+# deliberately tiny retry bound - far shorter than the old ~5s default and
+# shorter still than the proportionally-matched hold below - so a genuine
+# race for the lock between the two sibling respawns would exceed the bound
+# and surface as a failure; this proves secondmate_liveness_sweep's own
+# SECONDMATE_RESPAWN_SERIAL_LOCK, not the retry bound, is what keeps both
+# respawns from ever contending for fm-spawn.sh's lock at the same time.
+test_sweep_survives_real_self_collision_between_two_dead_secondmates() {
+  local w fb tmuxfb log out
+  w=$(new_world sweep-self-collision)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  add_sm_home "$w" sm2 firstmate:fm-sm2 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux_multi "$w")
+  log="$w/calls.log"; : > "$log"
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    FM_TEST_NEWWINDOW_SLEEP=0.5 FM_LOCK_STALE_AFTER=30 \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=2 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.05)
+
+  assert_not_contains "$out" "respawn failed" \
+    "two dead secondmates relaunching at once must never collide on each other's task-set lock try"
+  [ "$(grep -c 'fm-sm1 .*new-window' "$log")" -eq 1 ] \
+    || fail "sm1 must be launched exactly once, got: $(cat "$log")"
+  [ "$(grep -c 'fm-sm2 .*new-window' "$log")" -eq 1 ] \
+    || fail "sm2 must be launched exactly once, got: $(cat "$log")"
+  pass "sweep: two dead secondmates relaunching at once never collide with each other and both come back exactly once"
+}
+
+# secondmate_recheck_state_local's tri-state contract (point 2 of the fix):
+# once a retry's own recheck reads anything other than alive/dead/missing -
+# here, the endpoint going unreadable right as the retry re-probes it - the
+# retry must stop immediately, report through the existing skip wording, and
+# never launch a duplicate; it must not be misread as "still dead, keep
+# retrying" (which would retry forever past an external holder release) nor
+# as "recovered" (which would silently abandon a secondmate that is not
+# actually confirmed alive).
+test_sweep_stops_retry_on_unreadable_recheck() {
+  local w fb tmuxfb log out held holder lock
+  w=$(new_world sweep-recheck-unreadable)
+  add_sm_home "$w" sm1 firstmate:fm-sm1 pi
+  fb=$(make_toolchain "$w"); tmuxfb=$(make_liveness_tmux_then_unreadable "$w")
+  log="$w/calls.log"; : > "$log"
+
+  # An external holder forces at least one busy-retry, so the retry loop's
+  # recheck actually runs once before this returns.
+  held=$(hold_task_set_lock_for "$w/home/state" 2) \
+    || fail "could not stage a held task-set lock"
+  holder=${held%% *}
+  lock=${held#* }
+
+  out=$(run_bootstrap "$tmuxfb:$fb" "$w/home" missing "$log" \
+    SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=5 SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=0.1)
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+
+  assert_not_contains "$out" "respawn failed" \
+    "an unreadable recheck must stop the retry cleanly, not exhaust the bound as a failure"
+  assert_contains "$out" "SECONDMATE_LIVENESS: secondmate sm1: skipped: endpoint probe unreadable (backend=tmux)" \
+    "an unreadable recheck must be reported through the existing skip wording, by name"
+  [ ! -s "$log" ] || fail "an unreadable recheck must never launch a duplicate: $(cat "$log")"
+  pass "sweep: a retry whose recheck comes back unreadable stops cleanly with no duplicate launch"
 }
 
 test_sweep_respawns_confirmed_dead_secondmate() {
@@ -618,5 +905,9 @@ test_sweep_never_acts_on_unverified_harness_dead_reading
 test_sweep_converges_no_retouch_once_alive
 test_sweep_skipped_under_detect_only
 test_sweep_noop_with_no_secondmate_meta
+test_sweep_retries_through_task_set_lock_collision
+test_sweep_gives_up_after_lock_stays_busy_past_bound
+test_sweep_survives_real_self_collision_between_two_dead_secondmates
+test_sweep_stops_retry_on_unreadable_recheck
 
 echo "# all fm-secondmate-liveness tests passed"
