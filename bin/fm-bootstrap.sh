@@ -679,13 +679,26 @@ secondmate_liveness_sweep() {
   # primary-only no-op there. Mid-session liveness remains explicitly out of
   # scope and requires a separate periodic signal.
   [ -d "$STATE" ] || return 0
-  # Needed for FM_SPAWN_TASK_SET_BUSY_EXIT (secondmate_respawn_retry_busy
-  # below): this sweep runs ahead of secondmate_sync, which is where this
-  # file otherwise first sources the wake/lock library.
+  # Needed for FM_SPAWN_TASK_SET_BUSY_EXIT and the lock primitives
+  # (secondmate_respawn_retry_busy below): this sweep runs ahead of
+  # secondmate_sync, which is where this file otherwise first sources the
+  # wake/lock library.
   # shellcheck source=bin/fm-wake-lib.sh disable=SC1091
   . "$SCRIPT_DIR/fm-wake-lib.sh"
   local meta id remote_host label __fm_timing_stamp parallel=0
   SECONDMATE_RESPAWNED_IDS=""
+  # Every fresh --secondmate spawn this sweep fires shares one per-home
+  # task-set lock with fm-spawn.sh's own fresh-spawn critical section
+  # (fm_task_set_lock_path), taken there with a single try. Serializing this
+  # sweep's own respawn calls through this dedicated lock - held with the
+  # unbounded fm_lock_acquire_wait, safe because its own staleness reclaim
+  # bounds a genuinely abandoned holder - means no two of THIS sweep's
+  # respawns ever race each other for that lock, eliminating the self
+  # collision this sweep used to cause. secondmate_respawn_retry_busy's
+  # bounded retry-on-busy then only has to cover a rarer external collision
+  # (an ordinary crewmate/scout spawn or a forced teardown happening to land
+  # at the same moment), not four secondmates racing themselves.
+  SECONDMATE_RESPAWN_SERIAL_LOCK="$STATE/.secondmate-respawn-serial.lock"
   if bootstrap_parallel_begin; then
     parallel=1
   fi
@@ -736,35 +749,44 @@ secondmate_liveness_one_timed() {  # <meta> <id> <label>
 }
 
 # Fresh spawns in this home share one per-home task-set lock
-# (fm_task_set_lock_path), taken with a single try. This sweep can fire a
-# fresh --secondmate spawn for every secondmate found dead in the same pass
-# (in parallel, via bootstrap_parallel_spawn), so two or more collide on that
-# one lock and lose with the immediate refusal fm-spawn.sh's single try
-# always gives. Retrying belongs here, not in fm-spawn.sh: an ordinary
-# crewmate or scout spawn, and a relaunch, must keep refusing immediately,
-# and only the exact busy-lock refusal - identified by
-# FM_SPAWN_TASK_SET_BUSY_EXIT, never by matching the refusal's wording - is
-# safe to retry. <still-dead-check> and its arguments are invoked as an
-# ordinary command before every retry so a secondmate that came back on its
-# own (a third-party relaunch, a previous attempt that actually landed) is
-# never raced with a duplicate.
+# (fm_task_set_lock_path), taken by fm-spawn.sh with a single try and held
+# for that process's entire remaining lifetime (released only by its EXIT
+# trap) - for a remote secondmate, that is the whole SSH readiness, sync, and
+# launch sequence. secondmate_liveness_sweep serializes this sweep's own
+# respawn calls through SECONDMATE_RESPAWN_SERIAL_LOCK before they ever reach
+# fm-spawn.sh, so this retry only has to cover a rarer EXTERNAL collision -
+# an ordinary crewmate/scout spawn, or a forced teardown, holding the same
+# task-set lock at that moment. An ordinary crewmate or scout spawn, and a
+# relaunch, must keep refusing immediately; only the exact busy-lock
+# refusal - identified by FM_SPAWN_TASK_SET_BUSY_EXIT, never by matching the
+# refusal's wording - is safe to retry. <recheck-state-command> and its
+# arguments are invoked before every retry and must print the secondmate's
+# freshly classified state (the same vocabulary fm_backend_agent_state and
+# the remote state probe already use) as its last output line, so a
+# secondmate that came back on its own (a third-party relaunch, a previous
+# attempt that actually landed) is never raced with a duplicate, and a state
+# that is merely unreadable or ambiguous is not misread as either.
 #
 # Returns 0 (respawned; SECONDMATE_RESPAWN_OUT holds fm-spawn.sh's output), 1
 # (gave up; SECONDMATE_RESPAWN_OUT holds the failure output, with
 # SECONDMATE_RESPAWN_LOCK_BUSY=1 when the bound was reached while the lock
-# was still busy), or 2 (the still-dead check says it already recovered;
-# nothing was spawned).
-SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=${SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS:-20}
-SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=${SECONDMATE_RESPAWN_LOCK_RETRY_DELAY:-0.25}
+# was still busy), 2 (the recheck confirms "alive"; nothing was spawned), or
+# 3 (the recheck is neither dead/missing nor alive; nothing was spawned, and
+# SECONDMATE_RESPAWN_RECHECK_STATE holds the state the caller must report).
+SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS=${SECONDMATE_RESPAWN_LOCK_RETRY_ATTEMPTS:-30}
+SECONDMATE_RESPAWN_LOCK_RETRY_DELAY=${SECONDMATE_RESPAWN_LOCK_RETRY_DELAY:-0.5}
 
-secondmate_respawn_retry_busy() {  # <id> <still-dead-check-command...>
+secondmate_respawn_retry_busy() {  # <id> <recheck-state-command...>
   local id=$1
   shift
-  local attempt=0 out rc
+  local attempt=0 out rc state
   SECONDMATE_RESPAWN_LOCK_BUSY=0
+  SECONDMATE_RESPAWN_RECHECK_STATE=
   while :; do
+    fm_lock_acquire_wait "$SECONDMATE_RESPAWN_SERIAL_LOCK"
     out=$(FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "$id" --secondmate 2>&1)
     rc=$?
+    fm_lock_release "$SECONDMATE_RESPAWN_SERIAL_LOCK"
     if [ "$rc" -eq 0 ]; then
       SECONDMATE_RESPAWN_OUT=$out
       return 0
@@ -780,33 +802,71 @@ secondmate_respawn_retry_busy() {  # <id> <still-dead-check-command...>
       return 1
     fi
     sleep "$SECONDMATE_RESPAWN_LOCK_RETRY_DELAY"
-    "$@" || return 2
+    state=$("$@" 2>/dev/null) || state=unreadable
+    case "$state" in
+      dead|missing) ;;
+      alive) return 2 ;;
+      *)
+        SECONDMATE_RESPAWN_RECHECK_STATE=$state
+        return 3
+        ;;
+    esac
   done
 }
 
-# still-dead-check for a local secondmate: true (dead/missing) keeps retrying.
-secondmate_still_dead_local() {  # <backend> <target>
+# recheck-state-command for a local secondmate: prints the freshly probed
+# agent state (alive/dead/missing/ambiguous/unreadable/...).
+secondmate_recheck_state_local() {  # <backend> <target>
   local st
   st=$(fm_backend_agent_state "$1" "$2" 2>/dev/null) || st=unreadable
-  case "$st" in
-    dead|missing) return 0 ;;
-    *) return 1 ;;
+  printf '%s\n' "$st"
+}
+
+# recheck-state-command for a remote secondmate: prints the freshly probed
+# agent state; a failed probe itself is reported as unreadable rather than
+# conflated with a confirmed dead/missing state.
+secondmate_recheck_state_remote() {  # <id>
+  local out
+  if out=$("$SCRIPT_DIR/fm-on.sh" "$1" fm-remote-secondmate-control.sh state "$1" < /dev/null 2>/dev/null); then
+    printf '%s\n' "$(printf '%s\n' "$out" | tail -1)"
+  else
+    printf 'unreadable\n'
+  fi
+}
+
+# Single owner of the "skipped" wording for a local secondmate state that is
+# neither alive nor dead/missing, shared by the initial probe and by a
+# respawn retry's recheck stop (secondmate_respawn_retry_busy's rc=3).
+secondmate_skip_message_local() {  # <id> <backend> <harness> <state>
+  local id=$1 backend=$2 harness=$3 state=$4
+  case "$state" in
+    ambiguous)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: existing endpoint has ambiguous agent process (backend=$backend)"
+      ;;
+    unreadable)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: endpoint probe unreadable (backend=$backend)"
+      ;;
+    unverified-harness)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: recorded harness '$harness' is unverified for recovery (backend=$backend)"
+      ;;
+    *)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: agent recovery classifier unverified (backend=$backend)"
+      ;;
   esac
 }
 
-# still-dead-check for a remote secondmate: true (dead/missing, or still
-# unreadable) keeps retrying; only a confirmed non-dead state stops the retry.
-secondmate_still_dead_remote() {  # <id>
-  local out rc
-  if out=$("$SCRIPT_DIR/fm-on.sh" "$1" fm-remote-secondmate-control.sh state "$1" < /dev/null 2>/dev/null); then
-    rc=0
-  else
-    rc=$?
-  fi
-  [ "$rc" -eq 0 ] || return 0
-  case "$(printf '%s\n' "$out" | tail -1)" in
-    dead|missing) return 0 ;;
-    *) return 1 ;;
+# Single owner of the "skipped" wording for a remote secondmate state that is
+# neither alive nor dead/missing, shared by the initial probe and by a
+# respawn retry's recheck stop.
+secondmate_skip_message_remote() {  # <id> <remote_host> <state>
+  local id=$1 remote_host=$2 state=$3
+  case "$state" in
+    ambiguous|unreadable|unverified)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: remote endpoint state is $state on $remote_host"
+      ;;
+    *)
+      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: remote endpoint returned an invalid state"
+      ;;
   esac
 }
 
@@ -875,7 +935,7 @@ secondmate_liveness_one() {  # <meta> <id>
         ;;
       dead|missing)
         cause="remote endpoint $agent_state on its configured host"
-        secondmate_respawn_retry_busy "$id" secondmate_still_dead_remote "$id"
+        secondmate_respawn_retry_busy "$id" secondmate_recheck_state_remote "$id"
         respawn_rc=$?
         case "$respawn_rc" in
           0)
@@ -884,6 +944,9 @@ secondmate_liveness_one() {  # <meta> <id>
             ;;
           2)
             [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" != 1 ] || echo "BOOTSTRAP_INFO: secondmate $id recovered on its own before a retry could respawn it"
+            ;;
+          3)
+            secondmate_skip_message_remote "$id" "$remote_host" "$SECONDMATE_RESPAWN_RECHECK_STATE"
             ;;
           *)
             if [ "$SECONDMATE_RESPAWN_LOCK_BUSY" = 1 ]; then
@@ -895,9 +958,9 @@ secondmate_liveness_one() {  # <meta> <id>
         esac
         ;;
       ambiguous|unreadable|unverified)
-        echo "SECONDMATE_LIVENESS: secondmate $id: skipped: remote endpoint state is $agent_state on $remote_host"
+        secondmate_skip_message_remote "$id" "$remote_host" "$agent_state"
         ;;
-      *) echo "SECONDMATE_LIVENESS: secondmate $id: skipped: remote endpoint returned an invalid state" ;;
+      *) secondmate_skip_message_remote "$id" "$remote_host" "$agent_state" ;;
     esac
     return 0
   fi
@@ -924,7 +987,7 @@ secondmate_liveness_one() {  # <meta> <id>
       else
         cause="recorded endpoint confidently missing"
       fi
-      secondmate_respawn_retry_busy "$id" secondmate_still_dead_local "$backend" "$target"
+      secondmate_respawn_retry_busy "$id" secondmate_recheck_state_local "$backend" "$target"
       respawn_rc=$?
       case "$respawn_rc" in
         0)
@@ -933,6 +996,9 @@ secondmate_liveness_one() {  # <meta> <id>
           ;;
         2)
           [ "${FM_BOOTSTRAP_VERBOSE_FACTS:-0}" != 1 ] || echo "BOOTSTRAP_INFO: secondmate $id recovered on its own before a retry could respawn it"
+          ;;
+        3)
+          secondmate_skip_message_local "$id" "$backend" "$harness" "$SECONDMATE_RESPAWN_RECHECK_STATE"
           ;;
         *)
           if [ "$SECONDMATE_RESPAWN_LOCK_BUSY" = 1 ]; then
@@ -944,16 +1010,16 @@ secondmate_liveness_one() {  # <meta> <id>
       esac
       ;;
     ambiguous)
-      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: existing endpoint has ambiguous agent process (backend=$backend)"
+      secondmate_skip_message_local "$id" "$backend" "$harness" "$agent_state"
       ;;
     unreadable)
-      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: endpoint probe unreadable (backend=$backend)"
+      secondmate_skip_message_local "$id" "$backend" "$harness" "$agent_state"
       ;;
     unverified-harness)
-      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: recorded harness '$harness' is unverified for recovery (backend=$backend)"
+      secondmate_skip_message_local "$id" "$backend" "$harness" "$agent_state"
       ;;
     *)
-      echo "SECONDMATE_LIVENESS: secondmate $id: skipped: agent recovery classifier unverified (backend=$backend)"
+      secondmate_skip_message_local "$id" "$backend" "$harness" "$agent_state"
       ;;
   esac
   return 0
